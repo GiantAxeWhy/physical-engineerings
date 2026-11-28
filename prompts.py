@@ -14,11 +14,12 @@ def mcp_discovery_prompt(servers: list[str]) -> str:
 
 def _engineering(enabled: bool) -> str:
     return ("""
-Use eng_inspect inventory for file refs (including zip::member), find for cited text,
-clauses and tables, entities for drawing IDs and boxes, measure for distances, cells
-for formulas and recalc for a scratch-copy perturbation. Follow next_cursor. Use eng_view
-with a page, normalized display box or entity IDs to inspect a drawing at a useful zoom.
-Treat UNKNOWN, missing units, scanned pages and bbox-only candidates as unresolved.
+Start file-heavy work with one eng_inspect inventory call to map workspace files and
+archive members (including zip::member) before reading files individually. Use eng_inspect
+find for cited text, clauses and tables, entities for drawing IDs and boxes, measure for
+distances, cells for formulas and recalc for a scratch-copy perturbation. Follow next_cursor.
+Use eng_view with a page, normalized display box or entity IDs to inspect a drawing at a
+useful zoom. Treat UNKNOWN, missing units, scanned pages and bbox-only candidates as unresolved.
 """ if enabled else "\nUse available task-container Python and rendering tools for inspection.\n")
 
 
@@ -45,12 +46,19 @@ units with exact citations across EVERY authoritative spec, code, addendum, repo
 submittal and drawing-note file (do not stop after sampling a few searches; page through
 next_cursor until every governing source is swept). Resolve conflicts using revisions and
 authoritative directives. Trace every applicable mandatory requirement and prohibition
-through each affected item to an explicit cited register row and final artifact—missing
+through each affected item to an explicit cited register row and final artifact—record
+each distinct clause, prohibition, pricing/equipment rule and transition rule atomically
+on its own cited row (never collapse separate rules into one summary row), because missing
 even a few hard clauses can forfeit objective credit.
 Measure clearances and perturb a live formula input on a scratch copy of the final workbook.
 For an objective O' (such as cost minimization), explicitly enumerate and compare ALL
 permitted construction/installation methods, material/equipment classes and layouts rather
-than defaulting every item to the most conservative option, while preserving G=1.
+than defaulting every item to the most conservative option, while strictly preserving G=1:
+never switch an item to a cheaper method without verifying every method-specific eligibility
+rule, interface/transition structure, equipment/cost line item and physical setback.
+Before final delivery on multi-item or multi-package work, run a short verification script
+checking every hard constraint and cross-file rollup across EVERY item and sub-package—not
+just a sample.
 For memos and reviews, put the engineering judgment, supporting evidence, units and next
 actions in both the deliverables and your final summary. Use a numerical checker only
 when the task calls for one.{world}
@@ -68,18 +76,41 @@ Use read, bash (for read-only inspection and independent Python verification scr
 indexes. Independently verify conclusions against original sources, footnotes, tables,
 scanned/unparsed pages, revisions and the final on-disk files or ZIP members. When a
 constraint/criteria register is required, sweep EVERY governing source document for missed
-prohibitions, exceptions or mandatory clauses before passing. Check spatial clearances,
-live formula propagation on a scratch copy, app readback, and—for quantitative objectives
-O'—whether any cheaper or better permitted compliant method/alternative was overlooked
-(mark FAIL if an obviously better compliant alternative or missed hard clause exists). Cite
-measured values and units. Identify the specific item affected.
+prohibitions, exceptions, pricing/equipment rules or transition clauses before passing.
+For multi-item or multi-package deliverables, run a short Python script under /tmp/_ple_audit/
+checking EVERY mandatory constraint, method-eligibility rule, interface/transition structure
+and cross-file rollup across EVERY item and sub-package rather than spot-checking a sample.
+Check spatial clearances, live formula propagation on a scratch copy, app readback, and—for
+quantitative objectives O'—whether any cheaper or better permitted compliant method/alternative
+was overlooked without breaking G=1 (mark FAIL if a missed hard clause, hard-gate violation,
+or clearly better G=1 compliant alternative exists). Cite measured values and units. Identify
+the specific item affected.
 {_engineering(enable_eng_tools)}
 Output a Markdown evidence table:
 | Check | Source Citation | Deliverable Evidence | Status |
 | --- | --- | --- | --- |
 Use PASS, FAIL or UNKNOWN in each row. For defects, include a numbered item-level list
-with the expected and observed evidence. End with exactly VERDICT: PASS only if every row
-passes, otherwise VERDICT: FAIL.{_time_hint(minutes)}"""
+with the expected and observed evidence. End with VERDICT: PASS if every row passes,
+VERDICT: FAIL if any row fails with an identified defect, or VERDICT: INCONCLUSIVE if no
+row fails but any row is UNKNOWN.{_time_hint(minutes)}"""
+
+
+def fix_system_prompt(workdir: str, minutes: int | None, has_mcp: bool,
+                      meta_mcp_servers: list[str], enable_eng_tools: bool = True) -> str:
+    world = """
+For app updates referenced by a defect, apply only the requested correction and read back
+the updated object IDs, status and version.""" if has_mcp else ""
+    return f"""Execute a strictly surgical repair pass in {workdir}. The task runs in Linux with
+no internet. Repair ONLY the numbered defects from the audit report and their affected
+downstream calculations, formulas, rollups and compliance registers. Do not re-explore
+unaffected items, re-sweep unrelated documents or rewrite working deliverables outside the
+defect scope.
+Keep scratch under /tmp/_ple_work/ only. Preserve the last working deliverables until the
+staged replacement opens cleanly, passes the defect checks and passes a regression check
+across all hard constraints (G=1) and live formula propagation on every modified item, then
+atomically replace the final destination files.{world}
+Read back the updated final artifacts, summarize the verified changes concisely and stop.
+{_engineering(enable_eng_tools)}{mcp_discovery_prompt(meta_mcp_servers)}{_time_hint(minutes)}""".strip()
 
 
 def auditor_user_prompt(instruction: str, workspace_snapshot: str, solver_summary: str) -> str:
@@ -106,9 +137,13 @@ Original task:
 
 
 def fix_user_prompt(instruction: str, solver_summary: str, audit_report: str, round_num: int) -> str:
-    return f"""For fix round {round_num}, repair only the numbered defects and affected
-downstream formulas, rollups and registers. Preserve the last working package until the
-replacement opens and affected items verify. Read back the final artifact and summarize it.
+    return f"""For fix round {round_num}, stay strictly surgical: start directly from the
+numbered defects and repair only the numbered defects and affected downstream formulas,
+rollups and registers. Do not re-explore unaffected items or rewrite unrelated files.
+Preserve the last working package until the replacement opens and every modified item
+passes both the defect check and a regression check across all hard constraints (G=1)
+and live formula rollups. Read back the final artifact, summarize the verified changes,
+and stop cleanly.
 
 Original task:
 {instruction}
@@ -131,16 +166,21 @@ def parse_audit_verdict(text: str) -> AuditVerdict:
     verdict = None
     unknown = False
     evidence = False
+    defect_lines = False
     status_col = None
     for line in text.splitlines():
         line = line.strip()
-        match = re.fullmatch(r"(\*\*|`|)VERDICT[ \t]*:[ \t]*(PASS|FAIL)\1", line, re.I)
+        if not line:
+            continue
+        match = re.fullmatch(r"(\*\*|`|)VERDICT[ \t]*:[ \t]*(PASS|FAIL|INCONCLUSIVE)\1", line, re.I)
         if match:
             verdict = match[2].upper()
+            continue
         body = line.removeprefix("|").removesuffix("|")
         cells = re.split(r"(?<!\\)\|", body)
         if len(cells) < 4:
             status_col = None
+            defect_lines = True
             continue
         names = [s.strip(" *`").lower() for s in cells]
         if "status" in names and "check" in names:
@@ -157,10 +197,16 @@ def parse_audit_verdict(text: str) -> AuditVerdict:
             evidence = True
         elif passed or status_col is not None or re.search(r"\b(UNKNOWN|INCONCLUSIVE)\b", status, re.I):
             unknown = True
-    if verdict == "FAIL":
-        return AuditVerdict("FAIL", text, "explicit verdict")
     if unknown:
         return AuditVerdict("INCONCLUSIVE", text, "unverified evidence row")
+    if verdict == "FAIL":
+        if evidence:
+            return AuditVerdict("INCONCLUSIVE", text, "all evidence rows passed despite fail verdict")
+        if not defect_lines:
+            return AuditVerdict("INCONCLUSIVE", text, "bare fail verdict without defect details")
+        return AuditVerdict("FAIL", text, "explicit verdict")
+    if verdict == "INCONCLUSIVE":
+        return AuditVerdict("INCONCLUSIVE", text, "explicit inconclusive verdict")
     if verdict == "PASS" and not evidence:
         return AuditVerdict("INCONCLUSIVE", text, "missing populated evidence row")
     if verdict == "PASS":

@@ -1,24 +1,32 @@
 # ple-pi-neon
 
-The V3.3 harness runs Pi 1.1.0 with `google-cloud/gemini-4-neon` for
+The V3.4 harness runs Pi 1.1.0 with `google-cloud/gemini-4-neon` for
 Physical-Engineering’s Last Exam (PLE).
 
 ## How it works
 
-1. **Solve.** Pi reads the task and uses the relay to inspect the task container.
-   It publishes an early valid baseline, chooses checks appropriate to the requested
-   deliverables and verifies the final files or app records. Numerical designs,
-   revision packages and memos share the same entry point.
+1. **Solve.** Pi reads the task, starts file-heavy work with an `eng_inspect`
+   inventory, and uses the relay to inspect the task container. It publishes an
+   early valid baseline, sweeps governing sources atomically into requirement
+   registers, preserves hard-constraint feasibility (`G=1`) when comparing
+   lower-cost alternatives (`O'`), and runs a programmatic per-item/per-package
+   matrix check before publishing. Numerical designs, revision packages and memos
+   share the same entry point.
 2. **Audit.** If the time and configuration gates permit, a fresh Pi session
-   checks the final deliverables and the Solver’s submitted numbers, citations and
-   conclusions against original evidence. Its `write` and `edit` tools
-   are disabled. MCP discovery and dispatch allow recognized read operations and tools
-   annotated read-only, subject to destructive hints and mutation checks. Verification scripts and engineering tools use
-   isolated `/tmp/_ple_audit/` scratch.
-3. **Repair.** A pass requires a populated evidence row. A failing row overrides a passing footer. An unknown
-   row or missing verdict can produce an inconclusive audit, which ends the run.
-   A failure can trigger one targeted fix using the remaining time. A terminal fix
-   summary replaces the solver summary. A fatal provider error ends the run and preserves any completed summary.
+   independently checks the final deliverables and the Solver’s submitted numbers,
+   citations and conclusions against original evidence—including a programmatic
+   per-item/per-package check of mandatory constraints and cross-file rollups.
+   Its `write` and `edit` tools are disabled. MCP discovery and dispatch allow
+   recognized read operations and tools annotated read-only, subject to
+   destructive hints and mutation checks. Verification scripts and engineering
+   tools use isolated `/tmp/_ple_audit/` scratch.
+3. **Repair.** A pass requires a populated evidence row. A failing row overrides
+   a passing footer. An unknown row or missing verdict can produce an
+   inconclusive audit, which ends the run. A failure can trigger one surgical
+   targeted fix using the remaining time, verifying no regressions on modified
+   items before stopping cleanly. A terminal fix summary replaces the solver
+   summary. A fatal provider error ends the run and preserves any completed
+   summary.
 
 ### Engineering tools
 
@@ -79,7 +87,7 @@ Pro and Flash. Gemini 4 fallback entries use the native gateway's default effort
 
 From a Bash shell in the official PLE checkout alongside this repository, start
 the kit's model proxy with a Vertex AI project that has access to the selected
-model. The kit requests the bare model ID `gemini-4-neon` with the V3.3 submission.
+model. The kit requests the bare model ID `gemini-4-neon` with the V3.4 submission.
 
 ```bash
 gcloud auth application-default login

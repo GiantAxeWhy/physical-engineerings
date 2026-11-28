@@ -86,7 +86,8 @@ def _read_only(tool: dict[str, Any]) -> bool:
     words = re.findall(r"[a-z0-9]+", split)
     hints = tool.get("annotations")
     hints = hints if isinstance(hints, dict) else {}
-    if not words or hints.get("destructiveHint") is True or name == "mcp_call_tool":
+    if (not words or hints.get("destructiveHint") is True
+            or hints.get("readOnlyHint") is False or name == "mcp_call_tool"):
         return False
     # A service namespace may precede the verb (mail_search, tickets.get).
     # An object such as "issue" in get_issue is not an action.

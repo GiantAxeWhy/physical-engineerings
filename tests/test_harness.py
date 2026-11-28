@@ -25,14 +25,18 @@ class PromptTests(unittest.TestCase):
             ("", "INCONCLUSIVE"), (" \n", "INCONCLUSIVE"), ("PASS", "INCONCLUSIVE"),
             ("Some checks passed", "INCONCLUSIVE"), ("The note says VERDICT: PASS.", "INCONCLUSIVE"),
             ("VERDICT: FAIL\n1. Drawing thickness", "FAIL"),
+            ("VERDICT: FAIL", "INCONCLUSIVE"),
             ("VERDICT: FAIL\n**Verdict: PASS**", "INCONCLUSIVE"),
             ("VERDICT: PASS", "INCONCLUSIVE"),
             (table + "VERDICT: PASS", "INCONCLUSIVE"),
             (table + "| | | | PASS |\nVERDICT: PASS", "INCONCLUSIVE"),
             (table + "| load | | 2 kN | PASS |\nVERDICT: PASS", "INCONCLUSIVE"),
-            ("VERDICT: PASS\nVERDICT: FAIL", "FAIL"),
+            ("VERDICT: PASS\nVERDICT: FAIL", "INCONCLUSIVE"),
             (table+"| NO | MISSING | FAILED | PASS |\nVERDICT: PASS", "PASS"),
-            (table+"| A | spec | unknown | UNKNOWN |\nVERDICT: FAIL", "FAIL"),
+            (table+"| A | spec | matches | PASS |\nVERDICT: FAIL", "INCONCLUSIVE"),
+            (table+"| A | spec | unknown | UNKNOWN |\nVERDICT: FAIL", "INCONCLUSIVE"),
+            (table+"| A | spec | unknown | UNKNOWN |\nVERDICT: INCONCLUSIVE", "INCONCLUSIVE"),
+            (table+"| A | spec | unknown | UNKNOWN |\n| B | spec | bad | FAIL |\nVERDICT: FAIL", "FAIL"),
         ]
         for status in ("UNKNOWN", "INCONCLUSIVE", "FAIL", "NO", "MISSING", "FAILED", "ERROR"):
             expected = "INCONCLUSIVE" if status in ("UNKNOWN", "INCONCLUSIVE") else "FAIL"
@@ -64,18 +68,30 @@ class PromptTests(unittest.TestCase):
         def solver(minutes, enabled=True):
             return prompts.solver_system_prompt("/task", minutes, True, ["mail"], enabled)
         self.assertTrue(solver(4).startswith(solver(None)))
-        for fragment in ("eng_inspect", "eng_view", "read back object IDs", "O'", "G=1", "revision tables"):
+        for fragment in ("eng_inspect", "eng_view", "read back object IDs", "O'", "G=1",
+                         "revision tables", "on its own cited row",
+                         "method-specific eligibility", "EVERY item and sub-package"):
             self.assertIn(fragment, solver(None))
         for tool in mcp_proxy.META_TOOLS:
             self.assertIn(tool["name"], solver(None))
         self.assertNotIn("eng_inspect", solver(1, False))
         auditor = prompts.auditor_system_prompt("/task", 4)
         for fragment in ("read-only", "/tmp/_ple_audit/", "UNKNOWN",
+                         "EVERY item and sub-package", "method-eligibility",
                          "| Check | Source Citation | Deliverable Evidence | Status |"):
             self.assertIn(fragment, auditor)
         fix = prompts.fix_user_prompt("task", "summary", "specific issue", 1)
-        for fragment in ("specific issue", "only the numbered defects", "rollups", "final artifact"):
+        for fragment in ("specific issue", "only the numbered defects", "rollups",
+                         "final artifact", "strictly surgical", "regression check"):
             self.assertIn(fragment, fix)
+        fix_sys = prompts.fix_system_prompt("/task", 4, True, ["mail"], True)
+        self.assertTrue(fix_sys.startswith(prompts.fix_system_prompt("/task", None, True, ["mail"], True)))
+        for fragment in ("strictly surgical repair pass", "Repair ONLY the numbered defects",
+                         "Do not re-explore", "regression check", "eng_inspect"):
+            self.assertIn(fragment, fix_sys)
+        self.assertNotIn("compare ALL", fix_sys)
+        self.assertNotIn("EVERY item and sub-package", fix_sys)
+        self.assertNotIn("eng_inspect", prompts.fix_system_prompt("/task", 4, False, [], False))
 
 
 class MockMCPServer:
@@ -389,6 +405,7 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
                              "add insert modify rename move copy approve reject submit close reopen "
                              "assign publish reply comment flag star unstar tag untag").split()]
         denied += [{**tool("read_secret"), "annotations": {"readOnlyHint": True, "destructiveHint": True}},
+                   {**tool("get_next_ticket"), "annotations": {"readOnlyHint": False}},
                    {**tool("preview2"), "annotations": {"readOnlyHint": "true"}}]
         self.upstreams["http://task/small"].tools = allowed + denied
         for threshold in (0, 1000):
@@ -681,19 +698,26 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[0].get("thinking") for call in calls], [None, "low", None])
         self.assertIn(defect, calls[2][0]["prompt_text"])
         self.assertIn("fix round 1", calls[2][0]["prompt_text"])
+        self.assertIn("strictly surgical repair pass", calls[2][0]["system_prompt"])
+        self.assertNotIn("compare ALL", calls[2][0]["system_prompt"])
         self.assertEqual(session.exec.await_count, 1)
         self.assertEqual([call.args[0] for call in session.log.await_args_list],
                          ["Audit 1: FAIL"])
 
     async def test_inconclusive_and_interrupted_fix_preserve_summary(self):
-        for audit in ("", "PASS", "VERDICT: FAIL"):
+        table = "| Check | Source Citation | Deliverable Evidence | Status |\n|---|---|---|---|\n"
+        unknown_only = table + "| A | spec | unverified | UNKNOWN |\nVERDICT: FAIL"
+        all_pass_fail = table + "| A | spec | matches | PASS |\nVERDICT: FAIL"
+        real_fail = "VERDICT: FAIL\n1. Missing unit on table 2."
+        for audit in ("", "PASS", "VERDICT: FAIL", unknown_only, all_pass_fail, real_fail):
             session = self.make_session(1800)
             phases = [("Saved delivery",900),(audit,600)]
-            if audit == "VERDICT: FAIL":
+            if audit == real_fail:
                 phases.append(("",300))
-            answer, _ = await self.run_flow(session, phases)
+            answer, calls = await self.run_flow(session, phases)
             self.assertEqual(answer, "Saved delivery")
-            if audit != "VERDICT: FAIL":
+            if audit != real_fail:
+                self.assertEqual(len(calls), 2)
                 self.assertIn("Audit 1: INCONCLUSIVE",session.log.await_args.args[0])
         session = self.make_session(1800)
         await self.run_flow(session,[("Done",1300)],{"MAX_FIX_ROUNDS":"0"})
@@ -908,7 +932,7 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
                         active.final_message = "Delivered"
                         return active.final_message
                     if action == "fail":
-                        return "VERDICT: FAIL"
+                        return "VERDICT: FAIL\n1. Check failed."
                     if kwargs.get("fallback") is not None:
                         kwargs["fallback"].append("Partial claim")
                     if action != "partial":
@@ -942,7 +966,7 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
             calls.append((active.time_left(), budget))
             active.time_left.return_value -= budget + 30
             if opts.get("read_only"):
-                return "VERDICT: FAIL"
+                return "VERDICT: FAIL\n1. Check failed."
             active.final_message = "Delivered"
             return active.final_message
 

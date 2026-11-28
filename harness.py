@@ -35,6 +35,7 @@ from mcp_proxy import MCPProxyManager
 from prompts import (
     auditor_system_prompt,
     auditor_user_prompt,
+    fix_system_prompt,
     fix_user_prompt,
     mcp_discovery_prompt,
     parse_audit_verdict,
@@ -538,10 +539,15 @@ async def _solve(session: taskbridge.Session, fallback: list[str]) -> str:
                     await session.log(f"Audit 1: {verdict.status}{reason}")
                     left = session.time_left()
                     if verdict.status == "FAIL" and max_fixes and _has_time(left, min_fix):
+                        fix_budget = _phase_time(left)
                         fixed = await _checked_phase(
-                            session, relay, mcp, system_prompt=solver_prompt(left),
+                            session, relay, mcp,
+                            system_prompt=fix_system_prompt(
+                                session.workdir, _minutes(fix_budget),
+                                bool(session.mcp_servers), mcp.meta_servers, eng,
+                            ),
                             prompt_text=fix_user_prompt(session.instruction, submitted, verdict.report, 1),
-                            phase_budget_sec=_phase_time(left), update_final=True, fallback=fallback,
+                            phase_budget_sec=fix_budget, update_final=True, fallback=fallback,
                         )
                         summary = fixed or summary
     if not session.final_message:
