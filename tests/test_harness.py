@@ -54,6 +54,9 @@ class PromptTests(unittest.TestCase):
         self.assertLess(len(prompt.encode()), 11_000)
 
     def test_audit_extension_accepts_python_and_exposes_only_read_tools(self):
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not installed on host")
         subprocess.run(["node", pathlib.Path(__file__).with_name("audit_tools.mjs")],
                        check=True, capture_output=True, timeout=15)
 
@@ -389,7 +392,11 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
                    {**tool("preview2"), "annotations": {"readOnlyHint": "true"}}]
         self.upstreams["http://task/small"].tools = allowed + denied
         for threshold in (0, 1000):
-            with patch.object(asyncio, "start_server", new_callable=AsyncMock, return_value=self.listener):
+            fake_listener = SimpleNamespace(
+                sockets=[Mock(getsockname=lambda: ("127.0.0.1", 12345))],
+                close=Mock(), wait_closed=AsyncMock(),
+            )
+            with patch.object(asyncio, "start_server", new_callable=AsyncMock, return_value=fake_listener):
                 async with mcp_proxy.MCPProxyManager(self.session, self.relay, threshold) as proxy:
                     catalog = proxy._catalogs[urlsplit(proxy.endpoints_ro["small"]).path]
                     self.assertEqual(catalog.meta, threshold == 0)
