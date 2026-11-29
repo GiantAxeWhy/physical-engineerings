@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-11-29T01:01:09Z",
+  "harness": {
+    "name": "ple-pi-neon",
+    "model_api": "google-cloud/gemini-4-neon",
+    "tree": "f8e9e818dea0567d97f4db76a0b3c143708305685fa164672120e3d41e5b72bf",
+    "files": {
+      ".gitignore": "100644 1e37471b51ba7f6dd4204404067240ecacc4a746",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 d9e4a1a1b2aa1df3dbe0641b0bec5132ef5ed64f",
+      "eng_tools.py": "100644 4e31b16262aad4c829703d64414420769dc14a1b",
+      "harness.py": "100644 fa61a41ed17a7c194c90568188fc4941526ee932",
+      "mcp_proxy.py": "100644 c1fb805b0a78b1c428b418c2351ec7524100ca19",
+      "package-lock.json": "100644 5dba6d2880e4966fca650af70db1c7345d14d20b",
+      "package.json": "100644 701346d5e2e0f3fe4eee265d535319c0b8f634c5",
+      "prompts.py": "100644 6b8bce2b92fb47546248d683507ae2f32ce0b986",
+      "requirements.txt": "100644 7bc03d775075fc452cc88d8aa6292087dd8eec65",
+      "serve.py": "100644 a0b209c2c38dc8204a48d1eb9e48b123f646707f",
+      "submission.yaml": "100644 9eedb900a4fbc2e0e6fd57b44986057eb82ada98",
+      "task-tools.ts": "100644 feed108a90721c2aeb518e4ecd28441403680dee",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40",
+      "tests/audit_tools.mjs": "100644 21e3d1955b967bd18a30d3bdfde3a9d859676343",
+      "tests/test_eng_tools.py": "100644 5c993179010a8c5acf4dcb794e1cf37591e85968",
+      "tests/test_harness.py": "100644 fc96cc68c18f333c3344b6321f8d9d159d47587d"
+    },
+    "commit": "baca04ea2a7cc0b30492e30c13993022dd2283a8",
+    "dirty": false
+  },
+  "tasks": {
+    "data-center-site-model": {
+      "run": "v34-final-export-20261129",
+      "trial": "data-center-site-model__THyntif",
+      "ended": "ok",
+      "reward": 1.0,
+      "tree": "f8e9e818dea0567d97f4db76a0b3c143708305685fa164672120e3d41e5b72bf",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/frontier__DCBim__p6_002/submission/model.ifc": "1336f75059bfa3e2fef4b203ae9618c26467bf84"
+      },
+      "final_message": "f8fc34391755d253096b73d6886a265fd635b1f3",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
