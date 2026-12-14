@@ -40,6 +40,10 @@ const {default: register} = await import("../task-tools.ts");
 const tools = new Map();
 register({on() {}, registerTool(tool) { tools.set(tool.name, tool); }});
 assert.deepEqual([...tools.keys()].sort(), ["bash", "eng_inspect", "eng_view", "read"]);
+const [inspectFields] = tools.get("eng_inspect").parameters.args;
+for (const field of ["expected_delta", "delta_tol", "min_delta", "max_delta"]) {
+    assert.ok(Object.hasOwn(inspectFields, field), field);
+}
 const command = "python3 -c 'print(2 + 2)'";
 await tools.get("bash").execute("audit", {command});
 assert.deepEqual(commands, ["cd '/task' || exit 1\n" + command]);

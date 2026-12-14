@@ -18,6 +18,7 @@ from urllib.parse import quote
 import taskbridge
 
 PROBE_TIMEOUT_SEC = 60
+PROBE_BACKOFF_SEC = 1.5
 TEXT_LIMIT = 16_000
 STORE_BYTES = 16 * 1024**2
 PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26"}
@@ -41,8 +42,9 @@ _STRING = {"type": "string"}
 META_TOOLS = [
     _meta_tool("mcp_list_categories", "List upstream tool categories and samples.", {}),
     _meta_tool(
-        "mcp_search_tools", "Find upstream tools by name or purpose.",
-        {"query": _STRING, "limit": {"type": "integer", "default": 15}}, "query",
+        "mcp_search_tools", "Find tools by name or purpose. Repeat at next_offset for more matches.",
+        {"query": _STRING, "offset": {"type": "integer", "minimum": 0, "default": 0},
+         "limit": {"type": "integer", "minimum": 1, "default": 15}}, "query",
     ),
     _meta_tool(
         "mcp_get_tool_schema", "Read the full schema for up to 10 upstream tools.",
@@ -74,9 +76,16 @@ _MUTATIONS = set("""
 write create update delete remove edit modify put patch post send submit reply close approve
 reject assign set add insert append upload publish move rename copy mkdir save commit push
 cancel archive transition comment complete resolve reopen trigger execute run dispatch schedule
-book issue sign revoke mark trash flag star unstar tag untag
+book issue sign revoke mark trash flag star unstar tag untag upsert acknowledge ack increment
+decrement toggle enable disable start stop restart pause resume reset clear purge flush sync
+import claim release lock unlock mute unmute pin unpin subscribe unsubscribe invite kick ban
+merge split link unlink attach detach share unshare grant transfer promote demote escalate
+dismiss snooze erase overwrite wipe destroy drop truncate kill terminate restore revert rollback
+replace mutate undo redo clone fork apply deploy install uninstall bind unbind register unregister
+activate deactivate block unblock hide unhide swap format rebuild
 """.split())
 _READ_VERBS = set("get list read describe search fetch find query inspect lookup".split())
+_READ_NOUN_MODIFIERS = {"status", "history", "state", "flag", "flags", "receipt", "receipts", "count", "marker", "only"}
 
 
 def _read_only(tool: dict[str, Any]) -> bool:
@@ -89,21 +98,24 @@ def _read_only(tool: dict[str, Any]) -> bool:
     if (not words or hints.get("destructiveHint") is True
             or hints.get("readOnlyHint") is False or name == "mcp_call_tool"):
         return False
-    # A service namespace may precede the verb (mail_search, tickets.get).
-    # An object such as "issue" in get_issue is not an action.
-    verb = words[0]
-    if verb not in _READ_VERBS and verb not in _MUTATIONS:
-        # Explicitly delimited namespaces and commonly prefixed app tools.
-        if len(words) > 1 and (words[0] in {"docs", "mail", "ticket", "tickets"}
-                               or re.match(r"^[a-z0-9]+(?:[.:-]|__)", split)):
-            verb = words[1]
-    compound_write = any(a in {"and", "then"} and b in _MUTATIONS
-                         for a, b in zip(words, words[1:]))
-    if verb in _MUTATIONS or compound_write:
+    # Reject compound conjunctions unless the chained action is also strictly a read verb.
+    if any(a in {"and", "or", "then"} and b not in _READ_VERBS for a, b in zip(words, words[1:])):
         return False
-    if verb in _READ_VERBS:
+    # Accept a service prefix, but inspect the entire operation for side effects.
+    # "issue" can be the object of a read (jira_get_issue), or a verb (issue_permit).
+    for i, word in enumerate(words):
+        if word == "issue" and i and words[i - 1] in _READ_VERBS:
+            continue
+        if word in _MUTATIONS:
+            return False
+    if words[0] in _READ_VERBS:
         return True
-    return hints.get("readOnlyHint") is True and not (_MUTATIONS & set(words) - {"issue"})
+    if len(words) > 1 and words[1] in _READ_VERBS:
+        # Guard against "<unknown_verb>_read_status" where "read" is a noun modifier, not a verb.
+        if words[1] == "read" and len(words) > 2 and words[2] in _READ_NOUN_MODIFIERS:
+            return False
+        return True
+    return hints.get("readOnlyHint") is True
 
 
 class _Pages:
@@ -206,7 +218,7 @@ class _Catalog:
             ],
         }
 
-    def search(self, query: str, limit: int) -> list[dict[str, str]]:
+    def search(self, query: str, limit: int, offset: int = 0) -> dict[str, Any]:
         terms = _tokens(query)
         scored = []
         for name, tool in self.tools.items():
@@ -219,10 +231,18 @@ class _Catalog:
                 one_line = " ".join(description.split())
                 snippet = one_line[:237] + "..." if len(one_line) > 240 else one_line
                 scored.append((-score, name, snippet))
-        return [
+        matches = [
             {"name": name, "description": description}
-            for _, name, description in sorted(scored)[:limit]
+            for _, name, description in sorted(scored)[offset:offset + min(limit, 50)]
         ]
+        # Keep the cursor in units of tools even when Unicode escaping expands snippets.
+        while True:
+            end = offset + len(matches)
+            payload = {"matches": matches, "total": len(scored), "offset": offset,
+                       "next_offset": end if end < len(scored) else None}
+            if len(matches) <= 1 or len(json.dumps(_text_result(_json(payload)))) <= TEXT_LIMIT:
+                return payload
+            matches = matches[:len(matches) // 2]
 
     def schemas(self, names: list[str]) -> list[dict[str, Any]]:
         return [
@@ -243,10 +263,11 @@ class _Catalog:
         if name == "mcp_list_categories":
             return _bounded_result(_text_result(_json(self.categories())), self.pages)
         if name == "mcp_search_tools":
-            query, limit = args.get("query"), args.get("limit", 15)
-            if not isinstance(query, str) or type(limit) is not int or limit < 1:
-                return _text_result("Expected a string query and a positive integer limit.", error=True)
-            return _bounded_result(_text_result(_json(self.search(query, min(limit, 50)))), self.pages)
+            query, limit, offset = args.get("query"), args.get("limit", 15), args.get("offset", 0)
+            if (not isinstance(query, str) or type(limit) is not int or limit < 1
+                    or type(offset) is not int or offset < 0):
+                return _text_result("Expected string query, positive limit and nonnegative offset.", error=True)
+            return _bounded_result(_text_result(_json(self.search(query, limit, offset))), self.pages)
         if name == "mcp_get_tool_schema":
             names = args.get("tool_names")
             if not isinstance(names, list) or not all(isinstance(value, str) for value in names):
@@ -274,6 +295,15 @@ def _rpc_error(code: int, message: str, request_id: Any = None) -> dict[str, Any
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
+def _transient_probe_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    return isinstance(exc, (taskbridge.TaskError, taskbridge.MCPError, OSError)) and bool(
+        re.search(r"\b(connection|connect|timeout|timed out|ECONNREFUSED|ECONNRESET|ETIMEDOUT|"
+                  r"HTTP (?:408|502|503|504))\b", str(exc), re.I)
+    )
+
+
 class MCPProxyManager:
     """Expose full and read-only transports with task-local result pages."""
 
@@ -291,17 +321,31 @@ class MCPProxyManager:
     async def _probe(self, name: str, url: Any, timeout: float) -> _Catalog | None:
         if not isinstance(url, str) or not url:
             return None
-        try:
-            client = taskbridge.MCPClient(self.session, url)
-            async with asyncio.timeout(timeout):
-                await client.initialize()
-                tools = await client.list_tools()
-        except taskbridge.Cancelled:
-            raise
-        except Exception as exc:
-            await self.session.log(f"MCP probe for {name} failed ({type(exc).__name__}); endpoint unavailable.")
-            return None
-        return _Catalog(client, {tool["name"]: tool for tool in tools})
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        # Keep both attempts and backoff inside the original startup allowance.
+        first = (timeout - PROBE_BACKOFF_SEC) / 2
+        for attempt in range(2):
+            try:
+                duration = first if not attempt and first >= 1 else deadline - loop.time()
+                client = taskbridge.MCPClient(self.session, url)
+                async with asyncio.timeout(duration):
+                    await client.initialize()
+                    tools = await client.list_tools()
+                return _Catalog(client, {tool["name"]: tool for tool in tools})
+            except taskbridge.Cancelled:
+                raise
+            except Exception as exc:
+                left = self.session.time_left()
+                required = PROBE_BACKOFF_SEC + 1
+                if (not attempt and _transient_probe_error(exc)
+                        and deadline - loop.time() >= required and (left is None or left >= required)):
+                    await asyncio.sleep(PROBE_BACKOFF_SEC)
+                    continue
+                await self.session.log(
+                    f"MCP probe for {name} failed ({type(exc).__name__}); endpoint unavailable."
+                )
+                return None
 
     async def __aenter__(self) -> MCPProxyManager:
         servers = {
@@ -333,13 +377,13 @@ class MCPProxyManager:
                 await self.session.log("MCP meta-proxy could not listen; MCP endpoints unavailable.")
                 return self
             port = self._server.sockets[0].getsockname()[1]
-            token = secrets.token_urlsafe(24)
+            token, ro_token = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
             try:
                 byte_limit = int(os.getenv("MCP_SCHEMA_BYTE_LIMIT", "120000"))
             except ValueError:
                 byte_limit = 120_000
             schema_size = sum(len(_json(list(c.tools.values())).encode()) for c in catalogs.values())
-            pages = _Pages()
+            pages, audit_pages = _Pages(), _Pages()
             for name, catalog in catalogs.items():
                 path = f"/{token}/{quote(name, safe='')}"
                 direct_list = {"tools": [*catalog.tools.values(), META_TOOLS[-1]]}
@@ -351,11 +395,11 @@ class MCPProxyManager:
                 self.endpoints[name] = f"http://127.0.0.1:{port}{path}"
                 if catalog.meta:
                     self.meta_servers.append(name)
-                ro_path = f"/{token}/ro/{quote(name, safe='')}"
+                ro_path = f"/{ro_token}/ro/{quote(name, safe='')}"
                 self._catalogs[ro_path] = _Catalog(
                     catalog.client, {n: t for n, t in catalog.tools.items()
                                      if _read_only(t)},
-                    meta=catalog.meta, read_only=True, pages=pages,
+                    meta=catalog.meta, read_only=True, pages=audit_pages,
                 )
                 self.endpoints_ro[name] = f"http://127.0.0.1:{port}{ro_path}"
         return self

@@ -155,6 +155,8 @@ const inspectParams = Type.Object({
     region: opt(numbers), relation: opt(choice(["distance", "nearest", "clearance", "clash"])),
     a: opt(strings), b: opt(strings), threshold_m: opt(Type.Number({minimum: 0})), scale: opt(Type.Number()),
     range: opt(Type.String()), set: opt(Type.Array(Type.Object({cell: Type.String(), value: Type.Number()}))),
+    expected_delta: opt(Type.Number()), delta_tol: opt(Type.Number({minimum: 0, default: 0.01})),
+    min_delta: opt(Type.Number()), max_delta: opt(Type.Number()),
     watch: opt(strings), cursor: opt(Type.String()), limit: opt(Type.Integer({minimum: 1})),
 });
 const viewParams = Type.Object({

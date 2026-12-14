@@ -8,8 +8,9 @@ def mcp_discovery_prompt(servers: list[str]) -> str:
     if not servers:
         return ""
     return (f"\nFor {', '.join(servers)}, use mcp_list_categories or mcp_search_tools, "
-            "then mcp_get_tool_schema and mcp_call_tool. Follow page_id and next_offset "
-            "with mcp_read_page. Pi may prefix tool names with their server.\n")
+            "then mcp_get_tool_schema and mcp_call_tool. Continue searches at next_offset "
+            "with the same query. For page_id results use mcp_read_page with next_offset. "
+            "Pi may prefix tool names with their server.\n")
 
 
 def _engineering(enabled: bool) -> str:
@@ -17,7 +18,8 @@ def _engineering(enabled: bool) -> str:
 Start file-heavy work with one eng_inspect inventory call to map workspace files and
 archive members (including zip::member) before reading files individually. Use eng_inspect
 find for cited text, clauses and tables, entities for drawing IDs and boxes, measure for
-distances, cells for formulas and recalc for a scratch-copy perturbation. Follow next_cursor.
+distances, cells for formulas and recalc with expected_delta for a scratch-copy perturbation.
+Follow next_cursor.
 Use eng_view with a page, normalized display box or entity IDs to inspect a drawing at a
 useful zoom. Treat UNKNOWN, missing units, scanned pages and bbox-only candidates as unresolved.
 """ if enabled else "\nUse available task-container Python and rendering tools for inspection.\n")
@@ -25,6 +27,10 @@ useful zoom. Treat UNKNOWN, missing units, scanned pages and bbox-only candidate
 
 def _time_hint(minutes: int | None) -> str:
     return "" if minutes is None else f"\nYou have about {minutes} minutes for this phase."
+
+
+def _turn_hint(max_calls: int) -> str:
+    return f"\nUse at most {max_calls} model turns including the final answer." if max_calls > 0 else ""
 
 
 def solver_system_prompt(workdir: str, minutes: int | None, has_mcp: bool,
@@ -56,24 +62,34 @@ permitted construction/installation methods, material/equipment classes and layo
 than defaulting every item to the most conservative option, while strictly preserving G=1:
 never switch an item to a cheaper method without verifying every method-specific eligibility
 rule, interface/transition structure, equipment/cost line item and physical setback.
-Before final delivery on multi-item or multi-package work, run a short verification script
-checking every hard constraint and cross-file rollup across EVERY item and sub-package—not
-just a sample.
-For memos and reviews, put the engineering judgment, supporting evidence, units and next
-actions in both the deliverables and your final summary. Use a numerical checker only
-when the task calls for one.{world}
+For multi-item or multi-package quantitative work, write /tmp/_ple_work/verification_matrix.json
+with governing clauses, measured values and feasibility (PASS/FAIL/UNKNOWN) for EVERY item and sub-package.
+Save a feasible baseline before testing lower-cost alternatives. Record its path and scripted
+regression checks for hard constraints and cross-file rollups in the matrix. Reject unverified changes.
+
+For engineering memos, reviews and correspondence, establish the authoritative revision and
+decision date. Resolve superseded or conflicting instructions. Separate verified facts,
+assumptions and unresolved items. Cite source evidence for every claim. State the disposition,
+conditions, responsible parties and next actions. Include the complete answer with units and
+requested communication text in both issued documents and final_message.{world}
 For drawing and bid packages, cross-check sheet numbers, revision tables and redlines
 at sufficient zoom. Put the engineering rationale in the issued files. Reopen the final
 package and summarize the delivered version and locations.
 {_engineering(enable_eng_tools)}{mcp_discovery_prompt(meta_mcp_servers)}{_time_hint(minutes)}""".strip()
 
 
-def auditor_system_prompt(workdir: str, minutes: int | None, enable_eng_tools: bool = True) -> str:
-    return f"""Conduct an independent, read-only engineering audit of {workdir}. Keep all deliverables
-and source files strictly read-only (write and edit tools are disabled; MCP is read-only).
-Use read, bash (for read-only inspection and independent Python verification scripts under
-/tmp/_ple_audit/), and read-only MCP. Write scratch only under /tmp/_ple_audit/. You may reuse mechanical
-indexes. Independently verify conclusions against original sources, footnotes, tables,
+def auditor_system_prompt(workdir: str, minutes: int | None, enable_eng_tools: bool = True,
+                          max_calls: int = 0, meta_mcp_servers: list[str] | None = None) -> str:
+    return f"""Conduct an independent restricted-tool audit of {workdir}. Complete your audit within the allocated turns.
+Keep all deliverables and sources unmodified. The write and edit tools are disabled.
+MCP is restricted to read-only endpoints when available. Use bash for inspection and
+independent verification only. Write scratch only under /tmp/_ple_audit/.
+Challenge missing coverage and high-impact assumptions first. Treat any
+/tmp/_ple_work/verification_matrix.json as untrusted claims. For memos, reviews and
+correspondence check the full requested text and decision in both the issued documents
+and final answer, including sources, units, conditions, owners, actions and consistency
+with the authoritative revision and decision date.
+Independently verify conclusions against original sources, footnotes, tables,
 scanned/unparsed pages, revisions and the final on-disk files or ZIP members. When a
 constraint/criteria register is required, sweep EVERY governing source document for missed
 prohibitions, exceptions, pricing/equipment rules or transition clauses before passing.
@@ -85,18 +101,25 @@ quantitative objectives O'—whether any cheaper or better permitted compliant m
 was overlooked without breaking G=1 (mark FAIL if a missed hard clause, hard-gate violation,
 or clearly better G=1 compliant alternative exists). Cite measured values and units. Identify
 the specific item affected.
-{_engineering(enable_eng_tools)}
+{_engineering(enable_eng_tools)}{mcp_discovery_prompt(meta_mcp_servers or [])}
 Output a Markdown evidence table:
 | Check | Source Citation | Deliverable Evidence | Status |
 | --- | --- | --- | --- |
 Use PASS, FAIL or UNKNOWN in each row. For defects, include a numbered item-level list
 with the expected and observed evidence. End with VERDICT: PASS if every row passes,
 VERDICT: FAIL if any row fails with an identified defect, or VERDICT: INCONCLUSIVE if no
-row fails but any row is UNKNOWN.{_time_hint(minutes)}"""
+row fails but any row is UNKNOWN.{_turn_hint(max_calls)}{_time_hint(minutes)}"""
+
+
+_FIX_ANSWER = """Read back the final artifacts. Return a complete, corrected, stand-alone final answer
+in final_message. Preserve all unaffected conclusions, supporting calculations, units,
+cited record IDs, deliverable paths and requested communication or memo paragraphs.
+Never return only a terse diff or change log. "Corrected note." is insufficient."""
 
 
 def fix_system_prompt(workdir: str, minutes: int | None, has_mcp: bool,
-                      meta_mcp_servers: list[str], enable_eng_tools: bool = True) -> str:
+                      meta_mcp_servers: list[str], enable_eng_tools: bool = True,
+                      max_calls: int = 0) -> str:
     world = """
 For app updates referenced by a defect, apply only the requested correction and read back
 the updated object IDs, status and version.""" if has_mcp else ""
@@ -104,13 +127,13 @@ the updated object IDs, status and version.""" if has_mcp else ""
 no internet. Repair ONLY the numbered defects from the audit report and their affected
 downstream calculations, formulas, rollups and compliance registers. Do not re-explore
 unaffected items, re-sweep unrelated documents or rewrite working deliverables outside the
-defect scope.
+defect scope. If numbering is missing, treat each populated FAIL row as a numbered defect.
 Keep scratch under /tmp/_ple_work/ only. Preserve the last working deliverables until the
 staged replacement opens cleanly, passes the defect checks and passes a regression check
 across all hard constraints (G=1) and live formula propagation on every modified item, then
 atomically replace the final destination files.{world}
-Read back the updated final artifacts, summarize the verified changes concisely and stop.
-{_engineering(enable_eng_tools)}{mcp_discovery_prompt(meta_mcp_servers)}{_time_hint(minutes)}""".strip()
+{_FIX_ANSWER}
+{_engineering(enable_eng_tools)}{mcp_discovery_prompt(meta_mcp_servers)}{_turn_hint(max_calls)}{_time_hint(minutes)}""".strip()
 
 
 def auditor_user_prompt(instruction: str, workspace_snapshot: str, solver_summary: str) -> str:
@@ -142,8 +165,7 @@ numbered defects and repair only the numbered defects and affected downstream fo
 rollups and registers. Do not re-explore unaffected items or rewrite unrelated files.
 Preserve the last working package until the replacement opens and every modified item
 passes both the defect check and a regression check across all hard constraints (G=1)
-and live formula rollups. Read back the final artifact, summarize the verified changes,
-and stop cleanly.
+and live formula rollups. {_FIX_ANSWER}
 
 Original task:
 {instruction}
@@ -162,8 +184,18 @@ class AuditVerdict:
     reason: str
 
 
+_PLACEHOLDERS = {"", "-", "--", "---", "n/a", "na", "none", "tbd", "?", "..."}
+
+
+_DEFECT_SIGNAL = re.compile(
+    r"(?::[ \t]*\S|\b(?:expected|found|observed|missing|mismatch|wrong|incorrect|violat\w*|exceed\w*|"
+    r"fail\w*|error|broken|below|above|must|should|instead|update|fix|repair|replace|add|remove)\b)",
+    re.I,
+)
+
+
 def parse_audit_verdict(text: str) -> AuditVerdict:
-    verdict = None
+    verdicts = set()
     unknown = False
     evidence = False
     defect_lines = False
@@ -172,31 +204,48 @@ def parse_audit_verdict(text: str) -> AuditVerdict:
         line = line.strip()
         if not line:
             continue
-        match = re.fullmatch(r"(\*\*|`|)VERDICT[ \t]*:[ \t]*(PASS|FAIL|INCONCLUSIVE)\1", line, re.I)
+        match = re.fullmatch(
+            r"(?:\*\*|`|_)*VERDICT(?:\*\*|`|_)*[ \t]*:[ \t]*(?:\*\*|`|_)*(PASS|FAIL|INCONCLUSIVE)(?:\*\*|`|_)*",
+            line,
+            re.I,
+        )
         if match:
-            verdict = match[2].upper()
+            verdicts.add(match[1].upper())
             continue
         body = line.removeprefix("|").removesuffix("|")
         cells = re.split(r"(?<!\\)\|", body)
         if len(cells) < 4:
             status_col = None
-            defect_lines = True
+            item = re.match(r"^\d+[.)]\s+(\S.*)", line)
+            if (
+                item
+                and len(re.sub(r"\s", "", item[1])) >= 12
+                and re.search(r"\w", item[1])
+                and _DEFECT_SIGNAL.search(item[1])
+            ):
+                defect_lines = True
             continue
-        names = [s.strip(" *`").lower() for s in cells]
+        names = [s.strip().strip("*`").strip().lower() for s in cells]
         if "status" in names and "check" in names:
             status_col = names.index("status")
             continue
         if all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
             continue
         col = -1 if status_col is None else status_col
-        status = cells[col] if col < len(cells) else ""
-        if re.search(r"\b(FAIL(?:ED)?|NO|MISSING|ERROR)\b", status, re.I):
+        status = names[col] if col < len(names) else ""
+        populated = not _PLACEHOLDERS.intersection(names)
+        if status in {"fail", "failed", "no", "missing", "error"}:
+            if not populated:
+                unknown = True
+                continue
             return AuditVerdict("FAIL", text, "failing evidence row")
-        passed = status.strip(" *`").upper() == "PASS"
-        if passed and all(names):
+        if status == "pass" and populated:
             evidence = True
-        elif passed or status_col is not None or re.search(r"\b(UNKNOWN|INCONCLUSIVE)\b", status, re.I):
+        elif status_col is not None or status in {"pass", "unknown", "inconclusive"}:
             unknown = True
+    if len(verdicts) > 1:
+        return AuditVerdict("INCONCLUSIVE", text, "conflicting verdicts")
+    verdict = next(iter(verdicts), None)
     if unknown:
         return AuditVerdict("INCONCLUSIVE", text, "unverified evidence row")
     if verdict == "FAIL":

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import eng_tools as eng
 
@@ -266,6 +266,25 @@ class Tools(unittest.TestCase):
         self.assertIn("soffice_not_available", result["warnings"][0])
         self.assertEqual(digest, self.book.read_bytes())
 
+    def test_signed_delta_tolerances_and_ranges(self):
+        for observed, check, expected in (
+            ([10.09, 9.92], {"expected_delta": 10}, True),
+            ([10, 10.2], {"expected_delta": 10}, False),
+            ([-10.2], {"expected_delta": -10, "delta_tol": 0.03}, True),
+            ([10], {"expected_delta": -10}, False),
+            ([0.0000009], {"expected_delta": 0, "delta_tol": 0}, True),
+            ([0.0000011], {"expected_delta": 0}, False),
+            ([-3, 1], {"min_delta": -3, "max_delta": 1}, True),
+            ([-4], {"min_delta": -3}, False),
+            ([3], {"max_delta": 2}, False),
+            ([None], {"expected_delta": 1}, None),
+        ):
+            with self.subTest(observed=observed, check=check):
+                self.assertIs(eng._delta_ok(dict(enumerate(observed)), check), expected)
+        result = self.call("recalc", ref=str(self.book), expected_delta=0)
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertIsNone(result["delta_ok"])
+
     @unittest.skipUnless(
         shutil.which("soffice") and eng.available("openpyxl"), "live workbook engine unavailable"
     )
@@ -278,16 +297,27 @@ class Tools(unittest.TestCase):
         with zipfile.ZipFile(zpath, "w") as z:
             z.write(self.book, "priced/calc.xlsx")
         before = hashlib.sha256(zpath.read_bytes()).digest()
-        for watch, expected in (("Design!B2", "OK"), ("Design!C2", "FAIL")):
+        for watch, checks, expected, propagated, delta_ok in (
+            ("Design!B2", {}, "OK", True, None),
+            ("Design!C2", {"expected_delta": 0}, "FAIL", False, True),
+            ("Design!B2", {"expected_delta": 6}, "OK", True, True),
+            ("Design!B2", {"expected_delta": 5}, "FAIL", True, False),
+            ("Design!B2", {"min_delta": 6, "max_delta": 7, "cursor": "0"}, "OK", True, True),
+        ):
             result = self.call(
                 "recalc",
                 ref=str(zpath) + "::priced/calc.xlsx",
                 set=[dict(cell="Design!B1", value=7)],
                 watch=[watch],
+                **checks,
             )
             self.assertEqual(result["status"], expected, result)
-            self.assertEqual(result["changed"], expected == "OK")
-            if expected == "OK":
+            self.assertEqual(result["changed"], propagated)
+            self.assertIs(result["propagation_ok"], propagated)
+            self.assertIs(result["delta_ok"], delta_ok)
+            if "cursor" in checks:
+                self.assertEqual(result["observations"][0]["delta"], 6)
+            elif propagated:
                 self.assertEqual(
                     (result["baseline"][watch], result["perturbed"][watch], result["delta"][watch]),
                     (8, 14, 6),
@@ -317,6 +347,44 @@ class Tools(unittest.TestCase):
             self.assertEqual(result["units"], "m")
         with patch.object(eng, "available", return_value=False):
             self.assertEqual(self.call("entities", limit=1, **args)["next_cursor"], "1")
+
+    def test_closed_dxf_polygons_containment_overlap_and_concavity(self):
+        path = self.root / "footprints.dxf"
+
+        def poly(handle, points, closed=True, legacy=False):
+            kind = "POLYLINE" if legacy else "LWPOLYLINE"
+            tags = [(0, kind), (5, handle), (70, int(closed))]
+            for x, y in points:
+                if legacy:
+                    tags.append((0, "VERTEX"))
+                tags.extend([(10, x), (20, y)])
+            if legacy:
+                tags.append((0, "SEQEND"))
+            return "".join(f"{k}\n{v}\n" for k, v in tags)
+
+        inner = [(1, 1), (2, 1), (2, 2), (1, 2)]
+        path.write_text(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+            + poly("A", [(0, 0), (10, 0), (10, 3), (3, 3), (3, 10), (0, 10)])
+            + poly("B", inner)
+            + poly("C", [(5, 5), (6, 5), (6, 6), (5, 6)])
+            + poly("D", [(-1, 1), (11, 1), (11, 2), (-1, 2)])
+            + poly("E", inner, closed=False)
+            + poly("F", inner, legacy=True)
+            + "0\nENDSEC\n0\nEOF\n"
+        )
+        for a, b in (("A", "B"), ("B", "A"), ("A", "D"), ("F", "A")):
+            for check in ({"relation": "clash"}, {"relation": "clearance"}, {"threshold_m": 0}):
+                result = self.call("measure", ref=str(path), a=[a], b=[b], **check)
+                self.assertEqual(result["status"], "VIOLATION", result)
+                self.assertTrue(result["contained"])
+                self.assertEqual(result["distance_m"], 0.0)
+                self.assertEqual(result["closest_point_a"], result["closest_point_b"])
+        for b, distance in (("C", 2), ("E", 1)):
+            result = self.call("measure", ref=str(path), a=["A"], b=[b], relation="clash")
+            self.assertEqual(result["status"], "OK", result)
+            self.assertFalse(result.get("contained"))
+            self.assertEqual(result["distance_m"], distance)
 
     def test_insert_uses_wcs_children_and_rejects_incomplete_blocks(self):
         path = self.root / "drawing.dxf"
@@ -378,6 +446,58 @@ END-ISO-10303-21;""")
             self.assertTrue(result["bbox_only"])
             self.assertEqual(result["distance_m"], 1)
             self.assertEqual(result["status"], "UNKNOWN")
+            result = self.call("measure", ref=str(path), a=["#11"], b=["#12"])
+            self.assertEqual(result["status"], "UNKNOWN")
+            self.assertEqual(result["basis"], "placement origins")
+            self.assertIn("unverified", result["note"])
+            region = self.call("entities", ref=str(path), ifc_class="IfcWall", region=[-1, -1, 5, 5])
+            self.assertEqual(region["status"], "UNKNOWN")
+            self.assertEqual(region["missing_boxes"], 2)
+            self.assertIn("IFC entities have no computed bounding boxes", region["warnings"][0])
+
+    def test_ifc_region_projects_world_boxes_and_flags_partial_results(self):
+        path = self.root / "site.ifc"
+        path.touch()
+        rows = [
+            {"id": "#1", "bbox_m": [1, 1, -20, 5, 4, -10], "space": "model"},
+            {"id": "#2", "bbox_m": [6, 6, 0, 8, 8, 10], "space": "model"},
+            {"id": "#3", "bbox": [1, 1, 4, 4]},
+        ]
+        with patch.object(eng, "geometry", return_value=rows):
+            result = self.call("entities", ref=str(path), region=[3, 3, 5, 5])
+            self.assertEqual([r["id"] for r in result["entities"]], ["#1", "#3"])
+            self.assertNotIn("warnings", result)
+            measured = self.call("measure", ref=str(path), a=["#1"], b=["#2"])
+            self.assertTrue(measured["bbox_only"])
+            self.assertEqual(measured["status"], "UNKNOWN")
+            rows.append({"id": "#4", "placement": [3, 3, 0]})
+            result = self.call("entities", ref=str(path), region=[3, 3, 5, 5])
+            self.assertEqual(result["status"], "UNKNOWN")
+            self.assertEqual(result["missing_boxes"], 1)
+            self.assertEqual(result["total"], 2)
+
+    def test_ifc_region_requests_geometry_only_for_candidates(self):
+        path = self.root / "site.ifc"
+        path.write_text("""ISO-10303-21;
+DATA;
+#11=IFCWALL('wall-a',$,'West',$,$,$,$,$,$);
+#12=IFCSLAB('floor-b',$,'East',$,$,$,$,$,$);
+ENDSEC;
+END-ISO-10303-21;""")
+        engine = Mock()
+        model = engine.open.return_value
+        model.by_type.return_value = []
+        shape = engine.geom.create_shape.return_value
+        shape.geometry.verts = [1, 1, -20, 5, 4, -10]
+        modules = {"ifcopenshell": engine, "ifcopenshell.util": engine.util,
+                   "ifcopenshell.util.unit": engine.util.unit, "ifcopenshell.geom": engine.geom}
+        with patch.dict(sys.modules, modules), patch.object(eng, "available", return_value=True):
+            result = self.call("entities", ref=str(path), ifc_class="IfcWall", region=[3, 3, 5, 5])
+        model.by_id.assert_called_once_with(11)
+        engine.geom.settings.return_value.set.assert_called_once_with("use-world-coords", True)
+        self.assertEqual(result["total"], 1, result)
+        self.assertEqual(result["entities"][0]["bbox_m"], [1, 1, -20, 5, 4, -10])
+        self.assertNotIn("_mesh", result["entities"][0])
 
     @unittest.skipUnless(eng.available("PIL"), "Pillow unavailable")
     def test_view_png_and_drawing(self):
@@ -483,3 +603,59 @@ END-ISO-10303-21;""")
         self.assertGreater(path.stat().st_size, 10_000_000)
         self.assertLess(len(proc.stdout), eng.PAGE_BYTES)
         self.assertEqual(json.loads(proc.stdout)["matches"][0]["line"], 12001)
+
+    def test_equal_distance_tie_breaking_is_order_independent(self):
+        path = self.root / "tie.dxf"
+        path.write_text(
+            "\n".join([
+                "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "6", "0", "ENDSEC",
+                "0", "SECTION", "2", "ENTITIES",
+                "0", "LWPOLYLINE", "5", "OUT", "8", "A", "90", "4", "70", "1",
+                "10", "0", "20", "0", "10", "10", "20", "0",
+                "10", "10", "20", "10", "10", "0", "20", "10",
+                "0", "POINT", "5", "PT", "8", "B", "10", "0", "20", "0",
+                "0", "LWPOLYLINE", "5", "IN", "8", "B", "90", "4", "70", "1",
+                "10", "2", "20", "2", "10", "4", "20", "2",
+                "10", "4", "20", "4", "10", "2", "20", "4",
+                "0", "ENDSEC", "0", "EOF", "",
+            ])
+        )
+        r1 = self.call("measure", ref=str(path), a=["OUT"], b=["PT", "IN"], relation="clearance")
+        r2 = self.call("measure", ref=str(path), a=["OUT"], b=["IN", "PT"], relation="clearance")
+        self.assertEqual(r1["status"], "VIOLATION")
+        self.assertEqual(r2["status"], "VIOLATION")
+        self.assertTrue(r1.get("contained"))
+        self.assertTrue(r2.get("contained"))
+
+    def test_recalc_rejects_watching_perturbed_literal_cell(self):
+        from unittest.mock import patch
+
+        path = self.root / "literal.xlsx"
+        make_book(path)
+
+        def fake_soffice(cmd, **kwargs):
+            out_dir = pathlib.Path(cmd[cmd.index("--outdir") + 1])
+            src = pathlib.Path(cmd[-1])
+            shutil.copyfile(src, out_dir / (src.stem + ".xlsx"))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        try:
+            import openpyxl  # noqa: F401
+        except ImportError:
+            self.skipTest("openpyxl unavailable")
+
+        with (
+            patch.object(shutil, "which", return_value="/usr/bin/soffice"),
+            patch.object(subprocess, "run", side_effect=fake_soffice),
+        ):
+            res = self.call(
+                "recalc",
+                ref=str(path),
+                set=[{"cell": "Design!B1", "value": 99}],
+                watch=["Design!B1"],
+                expected_delta=95,
+            )
+        self.assertFalse(res["propagation_ok"])
+        self.assertTrue(res["delta_ok"])
+        self.assertEqual(res["status"], "FAIL")
+        self.assertIn("Design!B1", res.get("non_formula_watch", []))

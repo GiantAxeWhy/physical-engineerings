@@ -809,7 +809,20 @@ def dxf_records(path):
 def dxf_entities(path):
     units, section, block = 0, "", None
     blocks, top = {}, []
-    for name, tags in dxf_records(path):
+    records = dxf_records(path)
+    for name, tags in records:
+        if name == "POLYLINE":
+            # Legacy polylines store a dummy origin and separate VERTEX records.
+            tags = [(k, v) for k, v in tags if k not in (10, 20)]
+            for part, vertex in records:
+                if part == "SEQEND":
+                    break
+                if part != "VERTEX":
+                    raise ValueError("incomplete DXF POLYLINE")
+                tags.extend((k, v) for k, v in vertex
+                            if k in (10, 20, 40, 41, 42) or (k == 30 and float(v)))
+            else:
+                raise ValueError("unterminated DXF POLYLINE")
         d = dict(tags)
         if name == "SECTION":
             section = d.get(2)
@@ -915,13 +928,14 @@ def dxf_entities(path):
                 continue
             elif kind == "LINE":
                 pts.append(transform(mat, (num(11), num(21))))
-            elif kind == "LWPOLYLINE":
+            elif kind in ("LWPOLYLINE", "POLYLINE"):
                 xs = [float(v) for k, v in pairs if k == 10]
                 ys = [float(v) for k, v in pairs if k == 20]
                 pts = [transform(mat, p) for p in zip(xs, ys)]
                 if int(num(70)) & 1 and pts:
                     pts.append(pts[0])
                 if (len(xs) != len(ys) or int(num(90, len(xs))) != len(xs)
+                        or int(num(70)) & ~(1 | 128)
                         or any(float(v) for k, v in pairs if k in (40, 41, 42, 43))):
                     row["approximate"] = True
             elif kind in ("CIRCLE", "ARC"):
@@ -1020,6 +1034,13 @@ def step_model(path):
             if kind in relevant or fields.lstrip().startswith("'"):
                 records[ref] = kind, step_args(fields)
     return records
+
+
+def _matches_attributes(row, args):
+    return all(
+        k not in args or str(row.get(k, "")).casefold() == args[k].casefold()
+        for k in ("ifc_class", "storey", "layer")
+    )
 
 
 def ifc_entities(path, args):
@@ -1135,7 +1156,9 @@ def ifc_entities(path, args):
             meters_per_unit=factor,
             units="project units",
         )
-        if model is not None and ref in args.get("_geometry_ids", ()):
+        need_mesh = ref in args.get("_geometry_ids", ())
+        need_bounds = args.get("region") and _matches_attributes(row, args)
+        if model is not None and (need_mesh or need_bounds):
             try:
                 import ifcopenshell.geom as geom
 
@@ -1145,7 +1168,8 @@ def ifc_entities(path, args):
                 verts = shape.geometry.verts
                 axes = [verts[i::3] for i in range(3)]
                 row["bbox_m"] = [min(a) for a in axes] + [max(a) for a in axes]
-                row["_mesh"] = (list(zip(*axes)), list(zip(*[iter(shape.geometry.faces)] * 3)))
+                if need_mesh:
+                    row["_mesh"] = (list(zip(*axes)), list(zip(*[iter(shape.geometry.faces)] * 3)))
             except (RuntimeError, ValueError, ImportError, AttributeError):
                 pass
         yield row
@@ -1163,26 +1187,37 @@ def geometry(path, args):
 
 
 def entities(path, args):
-    def filtered():
-        for row in geometry(path, args):
-            for k in ("ifc_class", "storey", "layer"):
-                if k in args and str(row.get(k, "")).casefold() != args[k].casefold():
-                    break
-            else:
-                if args.get("query", "").casefold() not in compact(row).casefold():
-                    continue
-                box = row.get("bbox")
-                if (r := args.get("region")) and (
-                    not box or box[0] > r[2] or r[0] > box[2] or box[1] > r[3] or r[1] > box[3]
-                ):
-                    continue
-                # Curves have a concise analytic representation; view retains the tessellation.
-                if row.get("kind") in ("ARC", "CIRCLE") and len(row.get("points", [])) > 3:
-                    row["endpoints"] = [row["points"][0], row["points"][-1]]
-                    del row["points"]
-                yield row
+    region = args.get("region")
+    missing_boxes = 0
 
-    return page(filtered(), args, "entities")
+    def filtered():
+        nonlocal missing_boxes
+        for row in geometry(path, args):
+            if not _matches_attributes(row, args):
+                continue
+            if args.get("query") and args["query"].casefold() not in compact(row).casefold():
+                continue
+            if region:
+                box = row.get("bbox") or row.get("bbox_m")
+                if not box:
+                    if path.suffix.lower() == ".ifc":
+                        missing_boxes += 1
+                    continue
+                # Project [xmin,ymin,zmin,xmax,ymax,zmax] onto the XY region.
+                hi = len(box) // 2
+                if any(box[i] > region[i + 2] or region[i] > box[hi + i] for i in (0, 1)):
+                    continue
+            # Curves have a concise analytic representation; view retains the tessellation.
+            if row.get("kind") in ("ARC", "CIRCLE") and len(row.get("points", [])) > 3:
+                row["endpoints"] = [row["points"][0], row["points"][-1]]
+                del row["points"]
+            yield row
+
+    result = page(filtered(), args, "entities")
+    if missing_boxes:
+        return unknown("region filter unavailable: IFC entities have no computed bounding boxes",
+                       missing_boxes=missing_boxes, **result)
+    return result
 
 
 def point_segment(p, a, b):
@@ -1252,6 +1287,22 @@ def witnesses(a, b):
     return min(pairs, key=lambda pair: math.dist(*pair))
 
 
+def _inside_polygon(point, polygon):
+    """Even-odd ray crossing for a closed ring. Witnesses handle boundary contact."""
+    x, y = point
+    inside = False
+    for (x1, y1), (x2, y2) in zip(polygon, polygon[1:]):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            inside = not inside
+    return inside
+
+
+def _closed_polygon(row):
+    points = row["points"]
+    return (row.get("kind") in ("LWPOLYLINE", "POLYLINE")
+            and len(points) >= 4 and points[0] == points[-1])
+
+
 def measure(path, args):
     a, b = args["a"], args["b"]
     wanted = set(str(k) for k in [*a, *b])
@@ -1303,13 +1354,13 @@ def measure(path, args):
             raise UnexpandedInsert
         for child in members:
             if child.get("approximate") or child["kind"] not in {
-                "LINE", "LWPOLYLINE", "CIRCLE", "POINT", "INSERT"
+                "LINE", "LWPOLYLINE", "POLYLINE", "CIRCLE", "POINT", "INSERT"
             }:
                 raise UnexpandedInsert
             yield from expand(child)
 
     relation = args.get("relation", "distance")
-    best, nearest = None, math.inf
+    best, best_key = None, None
     try:
         a_entities = [(k, e) for k in a for e in expand(select(k))]
         b_entities = [(k, e) for k in b for e in expand(select(k))]
@@ -1366,20 +1417,38 @@ def measure(path, args):
                 extra.update(bbox_only=True, basis="placement origins")
         else:
             pa, pb = witnesses(e, f)
+            if _closed_polygon(e) and _closed_polygon(f):
+                # Intersecting edges already share a witness. For disjoint edges
+                # a single interior vertex suffices to establish containment.
+                if _inside_polygon(e["points"][0], f["points"]):
+                    pa = pb = e["points"][0]
+                elif _inside_polygon(f["points"][0], e["points"]):
+                    pa = pb = f["points"][0]
+                if pa == pb:
+                    extra["contained"] = True
         distance = math.dist(pa, pb)
         meters = distance * factor if factor and factor > 0 else None
+        if extra.get("contained"):
+            meters = 0.0  # Zero separation is independent of the drawing's unit scale.
         comparison = meters if meters is not None else distance
-        if comparison < nearest:
-            nearest = comparison
-            status = "OK"
-            if meters is None or extra.get("bbox_only") and relation in ("clearance", "clash"):
-                status = "UNKNOWN"
-            elif (
-                meters < args.get("threshold_m", 0)
-                or relation == "clash"
-                and (distance == 0 or extra.get("intersects"))
-            ):
-                status = "VIOLATION"
+        status = "OK"
+        if extra.get("bbox_only") or extra.get("basis") == "placement origins":
+            extra["note"] = "Approximate measurement only. Physical overlap/clearance is unverified."
+            status = "UNKNOWN"
+        elif extra.get("contained") and (relation in ("clearance", "clash") or "threshold_m" in args):
+            status = "VIOLATION"
+        elif meters is None:
+            status = "UNKNOWN"
+        elif (
+            meters < args.get("threshold_m", 0)
+            or relation == "clash"
+            and (distance == 0 or extra.get("intersects"))
+        ):
+            status = "VIOLATION"
+        severity = {"OK": 0, "UNKNOWN": 1, "VIOLATION": 2}[status]
+        key = (comparison, -severity, 0 if extra.get("contained") else 1)
+        if best is None or key < best_key:
+            best_key = key
             best = dict(
                 a=ek,
                 b=fk,
@@ -1395,7 +1464,25 @@ def measure(path, args):
     return best or unknown("empty selector set")
 
 
+def _delta_ok(deltas, args):
+    """Check the signed change of every watched cell against the same specification."""
+    target = args.get("expected_delta")
+    low, high = args.get("min_delta", -math.inf), args.get("max_delta", math.inf)
+    tol = args.get("delta_tol", 0.01)
+    if low > high or tol < 0:
+        raise ValueError("invalid delta bounds or tolerance")
+    if not deltas or any(d is None or not math.isfinite(d) for d in deltas.values()):
+        return None
+    return all(
+        low <= d <= high and (target is None or math.isclose(d, target, rel_tol=tol, abs_tol=1e-6))
+        for d in deltas.values()
+    )
+
+
 def recalc(path, args, scratch):
+    check_delta = any(k in args for k in ("expected_delta", "min_delta", "max_delta"))
+    if check_delta and not (args.get("set") and args.get("watch")):
+        return unknown("delta checks require set and watch", propagation_ok=None, delta_ok=None)
     soffice = shutil.which("soffice")
     if not soffice:
         return unknown("soffice_not_available: cannot execute live formula recalculation")
@@ -1475,26 +1562,40 @@ def recalc(path, args, scratch):
         failed = False
         if changes := args.get("set"):
             perturbed, after, new_errors = run("perturbed", changes)
-            expected = formulas.keys() - {sheet_cell(c["cell"], names[0]) for c in changes}
+            set_cells = {sheet_cell(c["cell"], names[0]) for c in changes}
+            expected = formulas.keys() - set_cells
             if expected != after.keys():
                 return unknown("formula locations changed during perturbation")
             errors.update(new_errors)
             delta, changed = {}, {}
+            non_formula_watch = []
             for w, v in baseline.items():
+                key = sheet_cell(w, names[0])
+                if key in set_cells or key not in after:
+                    non_formula_watch.append(w)
                 new = perturbed[w]
                 changed[w] = v != new
                 delta[w] = (
                     new - v if type(v) in (int, float) and type(new) in (int, float) else None
                 )
                 missing |= new is None
+            if non_formula_watch:
+                propagation_ok = False
+            else:
+                propagation_ok = all(changed.values()) and bool(watch) if not missing else None
+            delta_ok = _delta_ok(delta, args) if check_delta else None
             result.update(
                 perturbed=perturbed,
                 delta=delta,
-                changed=all(changed.values()) and bool(watch),
+                changed=bool(propagation_ok),
                 changed_cells=changed,
+                propagation_ok=propagation_ok,
+                delta_ok=delta_ok,
             )
-            failed = bool(watch) and not all(changed.values())
-            missing |= not watch
+            if non_formula_watch:
+                result["non_formula_watch"] = non_formula_watch
+            failed = propagation_ok is False or delta_ok is False
+            missing |= not watch or (check_delta and delta_ok is None)
         # Unsupported functions and unresolved external data are not a live verification.
         unsupported = any(
             "_xlfn." in f.lower() or "_xludf." in f.lower() for f in original.values()
@@ -1512,7 +1613,7 @@ def recalc(path, args, scratch):
 
             result = {
                 **page(observations(), args, "observations"),
-                **({"changed": result["changed"]} if "changed" in result else {}),
+                **{k: v for k, v in result.items() if not isinstance(v, dict)},
             }
         return dict(status=status, formula_errors=sorted(errors)[:30], **result)
 

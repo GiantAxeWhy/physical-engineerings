@@ -37,7 +37,6 @@ from prompts import (
     auditor_user_prompt,
     fix_system_prompt,
     fix_user_prompt,
-    mcp_discovery_prompt,
     parse_audit_verdict,
     resume_user_prompt,
     solver_system_prompt,
@@ -172,13 +171,21 @@ async def configure(
     return name, model
 
 
-_ERROR_CODES = re.compile(r"\b(400|401|402|403|404|408|409|429|500|502|503|504)\b")
+_ERROR_CODES = re.compile(
+    r'(?:^[ \t]*|\b(?:http(?:/\d+(?:\.\d+)?)?|status(?:[_ -]?code)?|code|error)\b'
+    r'["\x27 \t:=\-]*)'
+    r'(400|401|402|403|404|408|409|429|500|502|503|504)\b'
+    r'(?![ \t]*(?:ms|milliseconds?|s|sec(?:onds?)?|minutes?|tokens?)\b)',
+    re.I | re.M,
+)
 _ERROR_KINDS = re.compile(
     r"\b(PAYMENT_REQUIRED|DEPLETED|BILLING|RESOURCE_EXHAUSTED|RATE_LIMIT|TOO_MANY_REQUESTS|"
     r"OVERLOADED|UNAVAILABLE|TIMEOUT|DEADLINE_EXCEEDED|INVALID_ARGUMENT|CONNECTION|INTERNAL|QUOTA)\b",
     re.I,
 )
-_NON_RETRYABLE_TAGS = {"400", "401", "402", "403", "404", "PAYMENT_REQUIRED", "DEPLETED", "BILLING", "INVALID_ARGUMENT"}
+_RETRYABLE_HTTP_CODES = {"408", "409", "429", "500", "502", "503", "504"}
+_FATAL_HTTP_CODES = {"400", "401", "402", "403", "404"}
+_NON_RETRYABLE_TAGS = _FATAL_HTTP_CODES | {"PAYMENT_REQUIRED", "DEPLETED", "BILLING", "INVALID_ARGUMENT"}
 
 
 def _safe_error_tag(message: Any) -> str:
@@ -199,6 +206,10 @@ def _is_retryable_error(error_tag: str | None) -> bool:
     if not error_tag:
         return True
     tags = {t.strip().upper() for t in error_tag.split(",") if t.strip()}
+    if tags & _FATAL_HTTP_CODES:
+        return False
+    if tags & _RETRYABLE_HTTP_CODES:
+        return True
     return not bool(tags & _NON_RETRYABLE_TAGS)
 
 
@@ -228,6 +239,8 @@ class Run:
                 if block.get("type") == "text"
             ).strip()
             self.last_stop_reason = stop
+            if stop == "stop":
+                self.fatal_error_tag = None
             if text:
                 self.last_non_empty_text = text
                 if stop == "stop":
@@ -291,6 +304,7 @@ async def run_pi_phase(
     system_prompt: str,
     prompt_text: str,
     phase_budget_sec: float | None = None,
+    max_calls: int = 0,
     read_only: bool = False,
     update_final: bool = True,
     require_reply: bool = False,
@@ -336,11 +350,35 @@ async def run_pi_phase(
                     "--append-system-prompt", system_prompt,
                 ]
                 run = Run(session, model, update_final)
-                done = await taskbridge.run_process(
-                    ["/bin/sh", "-c", 'exec "$@" 2>/dev/null', "pi", *argv], session, env=env, cwd=str(work), on_line=run.on_line,
+                stop_message = None
+
+                async def on_line(line: bytes) -> None:
+                    nonlocal stop_message
+                    if stop_message:
+                        return
+                    await run.on_line(line)
+                    if run.fatal_error_tag:
+                        stop_message = f"pi phase stopped on fatal provider error ({run.fatal_error_tag})"
+                    elif 0 < max_calls <= run.calls and run.last_stop_reason != "stop":
+                        stop_message = f"pi phase hit call cap (max_calls={max_calls})"
+                    if stop_message:
+                        # The bridge suppresses callback exceptions. Cancelling its task
+                        # runs the same process-group cleanup as a phase timeout.
+                        process.cancel()
+
+                process = asyncio.create_task(taskbridge.run_process(
+                    ["/bin/sh", "-c", 'exec "$@" 2>/dev/null', "pi", *argv],
+                    session, env=env, cwd=str(work), on_line=on_line,
                     stdin=prompt_text.encode("utf-8"),
                     stop_before_sec=STOP_BEFORE_SEC, log_prefix="pi: ",
-                )
+                ))
+                try:
+                    done = await process
+                except asyncio.CancelledError:
+                    if not stop_message or asyncio.current_task().cancelling():
+                        raise
+                    await session.log(stop_message)
+                    return ""
                 if not run.replies:
                     detail = f"pi exited with {done.code} before the model answered."
                     if require_reply:
@@ -363,8 +401,10 @@ async def run_pi_phase(
                     input_tokens=run.input_tokens,
                     replies=run.replies,
                 )
-            if fallback is not None and update_final and run.last_non_empty_text:
-                fallback[:] = [run.last_non_empty_text]
+            if fallback is not None and update_final:
+                candidate = run.final_text if fallback else run.last_non_empty_text
+                if candidate:
+                    fallback[:] = [candidate]
             await session.log(f"pi phase calls={run.calls} input_tokens={run.input_tokens} "
                               f"cache_read_tokens={run.cache_read_tokens} output_tokens={run.output_tokens}")
     if read_only and run and run.last_stop_reason != "stop":
@@ -438,6 +478,10 @@ async def _solve(session: taskbridge.Session, fallback: list[str]) -> str:
     min_audit = _env_int("MIN_AUDIT_SEC", 30 if force_audit else 300)
     min_fix = _env_int("MIN_FIX_SEC", 30 if force_audit else 240)
     max_fixes = _env_int("MAX_FIX_ROUNDS", 1, minimum=0)
+    audit_max_sec = _env_int("AUDIT_MAX_SEC", 900, minimum=0)
+    audit_max_calls = _env_int("AUDIT_MAX_CALLS", 22, minimum=0)
+    fix_max_sec = _env_int("FIX_MAX_SEC", 900, minimum=0)
+    fix_max_calls = _env_int("FIX_MAX_CALLS", 18, minimum=0)
     max_resumes = _env_int("MAX_ERROR_RESUMES", 2, minimum=0)
     backoff_sec = _env_int("ERROR_BACKOFF_SEC", 35, minimum=0)
     audit_enabled = audit_enabled and (max_fixes >= 1 or force_audit)
@@ -449,7 +493,7 @@ async def _solve(session: taskbridge.Session, fallback: list[str]) -> str:
             def solver_prompt(budget: float | None) -> str:
                 return solver_system_prompt(
                     session.workdir, _minutes(_phase_time(session.time_left(), budget)),
-                    bool(session.mcp_servers), mcp.meta_servers, eng,
+                    bool(mcp.endpoints), mcp.meta_servers, eng,
                 )
 
             def solver_allocation(left):
@@ -504,26 +548,32 @@ async def _solve(session: taskbridge.Session, fallback: list[str]) -> str:
                 if _has_time(left, min_audit):
                     # This is also the text the grader would receive if no fix completes.
                     submitted = summary or (fallback[-1] if fallback else "")
-                    async def audit_once(remaining):
-                        budget = _phase_time(remaining)
+                    audit_deadline = time.monotonic() + audit_max_sec if audit_max_sec else None
+
+                    async def audit_once(remaining, seconds, calls):
+                        budget = _phase_time(remaining, seconds)
                         if remaining is not None and max_fixes and remaining > min_fix + HANDOFF_SEC:
                             budget = min(budget, remaining - min_fix - HANDOFF_SEC)
                         meta = {}
                         report = await _checked_phase(
                             session, relay, mcp, read_only=True, update_final=False,
-                            system_prompt=(auditor_system_prompt(session.workdir, _minutes(budget), eng)
-                                           + mcp_discovery_prompt(mcp.meta_servers)),
+                            system_prompt=auditor_system_prompt(
+                                session.workdir, _minutes(budget), eng, calls, mcp.meta_servers,
+                            ),
                             prompt_text=auditor_user_prompt(session.instruction, snapshot, submitted),
-                            phase_budget_sec=budget,
+                            phase_budget_sec=budget, max_calls=calls,
                             thinking=audit_thinking(os.environ.get("MODEL_NAME", "")),
                             phase_meta=meta,
                         )
                         return report, meta
 
-                    audit_text, audit_meta = await audit_once(left)
+                    audit_text, audit_meta = await audit_once(left, audit_max_sec or None, audit_max_calls)
+                    used_calls = audit_meta.get("calls", 0)
                     if (
                         audit_meta.get("stop_reason") == "error"
                         and audit_meta.get("input_tokens", 0) == 0
+                        and (not audit_max_calls or used_calls < audit_max_calls)
+                        and (audit_deadline is None or time.monotonic() + backoff_sec < audit_deadline)
                         and _has_time(session.time_left(), backoff_sec + min_audit)
                     ):
                         await session.log(
@@ -532,22 +582,26 @@ async def _solve(session: taskbridge.Session, fallback: list[str]) -> str:
                         if backoff_sec > 0:
                             await asyncio.sleep(backoff_sec)
                         left = session.time_left()
-                        if _has_time(left, min_audit):
-                            audit_text, audit_meta = await audit_once(left)
+                        seconds = None if audit_deadline is None else audit_deadline - time.monotonic()
+                        if _has_time(left, min_audit) and (seconds is None or seconds > 0):
+                            audit_text, audit_meta = await audit_once(
+                                left, seconds, max(0, audit_max_calls - used_calls),
+                            )
                     verdict = parse_audit_verdict(audit_text)
                     reason = f" ({verdict.reason})" if verdict.status == "INCONCLUSIVE" else ""
                     await session.log(f"Audit 1: {verdict.status}{reason}")
                     left = session.time_left()
                     if verdict.status == "FAIL" and max_fixes and _has_time(left, min_fix):
-                        fix_budget = _phase_time(left)
+                        fix_budget = _phase_time(left, fix_max_sec or None)
                         fixed = await _checked_phase(
                             session, relay, mcp,
                             system_prompt=fix_system_prompt(
                                 session.workdir, _minutes(fix_budget),
-                                bool(session.mcp_servers), mcp.meta_servers, eng,
+                                bool(mcp.endpoints), mcp.meta_servers, eng, fix_max_calls,
                             ),
                             prompt_text=fix_user_prompt(session.instruction, submitted, verdict.report, 1),
-                            phase_budget_sec=fix_budget, update_final=True, fallback=fallback,
+                            phase_budget_sec=fix_budget, max_calls=fix_max_calls,
+                            update_final=True, fallback=fallback,
                         )
                         summary = fixed or summary
     if not session.final_message:

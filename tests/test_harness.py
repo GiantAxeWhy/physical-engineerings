@@ -24,9 +24,11 @@ class PromptTests(unittest.TestCase):
         cases = [
             ("", "INCONCLUSIVE"), (" \n", "INCONCLUSIVE"), ("PASS", "INCONCLUSIVE"),
             ("Some checks passed", "INCONCLUSIVE"), ("The note says VERDICT: PASS.", "INCONCLUSIVE"),
-            ("VERDICT: FAIL\n1. Drawing thickness", "FAIL"),
+            ("VERDICT: FAIL\n1. Drawing thickness: expected 12 mm, found 8 mm", "FAIL"),
+            ("VERDICT: FAIL\n1. Independent audit", "INCONCLUSIVE"),
             ("VERDICT: FAIL", "INCONCLUSIVE"),
             ("VERDICT: FAIL\n**Verdict: PASS**", "INCONCLUSIVE"),
+            ("VERDICT: **FAIL**\nVERDICT: PASS", "INCONCLUSIVE"),
             ("VERDICT: PASS", "INCONCLUSIVE"),
             (table + "VERDICT: PASS", "INCONCLUSIVE"),
             (table + "| | | | PASS |\nVERDICT: PASS", "INCONCLUSIVE"),
@@ -56,6 +58,68 @@ class PromptTests(unittest.TestCase):
         self.assertIn("untrusted", prompt)
         self.assertNotIn("�", prompt)
         self.assertLess(len(prompt.encode()), 11_000)
+
+    def test_repair_requires_a_complete_replacement_answer(self):
+        for prompt in (prompts.fix_system_prompt("/task", 5, False, []),
+                       prompts.fix_user_prompt("task", "original", "defect", 1)):
+            for phrase in ("complete, corrected, stand-alone final answer", "final_message",
+                           "unaffected conclusions", "supporting calculations", "units",
+                           "record IDs", "deliverable paths", "communication or memo paragraphs",
+                           "Never return only", "Corrected note."):
+                self.assertIn(phrase, prompt)
+
+    def test_correspondence_matrix_and_budget_suffixes(self):
+        solver = prompts.solver_system_prompt("/task", 7, False, [])
+        audit = prompts.auditor_system_prompt("/task", None)
+        for phrase in ("authoritative revision", "decision date", "correspondence",
+                       "/tmp/_ple_work/verification_matrix.json"):
+            self.assertIn(phrase, solver)
+            self.assertIn(phrase, audit)
+        for phrase in ("superseded", "verified facts", "unresolved items", "every claim",
+                       "responsible parties", "final_message", "PASS/FAIL/UNKNOWN",
+                       "feasible baseline", "regression"):
+            self.assertIn(phrase, solver)
+        for phrase in ("restricted-tool", "write and edit tools are disabled", "untrusted",
+                       "missing coverage", "high-impact assumptions",
+                       "Complete your audit within the allocated turns"):
+            self.assertIn(phrase, audit)
+        self.assertTrue(solver.endswith("7 minutes for this phase."))
+        for build in (
+            lambda m, n: prompts.auditor_system_prompt("/task", m, True, n, ["mail"]),
+            lambda m, n: prompts.fix_system_prompt("/task", m, True, ["mail"], True, n),
+        ):
+            base = build(None, 0)
+            self.assertIn("mcp_search_tools", base)
+            self.assertTrue(build(3, 4).startswith(base))
+            self.assertIn("4 model turns", build(3, 4)[len(base):])
+            self.assertTrue(build(3, 4).endswith("3 minutes for this phase."))
+
+    def test_verdict_requires_substantive_consistent_evidence(self):
+        passed = "| load | §2 | 3 kN | PASS |\n"
+        failed = "| load | §2 | 1 kN | FAIL |\n"
+        for body in ("# Independent audit", "1. Independent audit", "1. Independent audit:",
+                     "I reviewed the report.", "1. too short",
+                     "1) 1 2 3 4 5 6 7 8 9 0 1", "2. ------------------",
+                     passed + "1. A missing calculation."):
+            self.assertEqual(prompts.parse_audit_verdict(body + "\nVERDICT: FAIL").status,
+                             "INCONCLUSIVE", body)
+        for placeholder in ("", "-", "--", "---", "N/A", "na", "none", "**TBD**", "?", "..."):
+            for status in ("PASS", "FAIL"):
+                for index in range(3):
+                    cells = ["Check A", "§2", "3 kN", status]
+                    cells[index] = placeholder
+                    report = "| " + " | ".join(cells) + f" |\nVERDICT: {status}"
+                    self.assertEqual(prompts.parse_audit_verdict(report).status, "INCONCLUSIVE", report)
+        for first, last in (("FAIL", "PASS"), ("**FAIL**", "PASS"), ("PASS", "FAIL"), ("INCONCLUSIVE", "PASS")):
+            footers = f"VERDICT: {first}\n**VERDICT: {last}**"
+            self.assertEqual(prompts.parse_audit_verdict(passed + footers).status, "INCONCLUSIVE")
+            self.assertEqual(prompts.parse_audit_verdict(failed + footers).status, "FAIL")
+        self.assertEqual(
+            prompts.parse_audit_verdict("  2) Section 4: expected 12 mm, found 8 mm\nVERDICT: FAIL").status,
+            "FAIL",
+        )
+        self.assertEqual(prompts.parse_audit_verdict(passed + "VERDICT: INCONCLUSIVE").status,
+                         "INCONCLUSIVE")
 
     def test_audit_extension_accepts_python_and_exposes_only_read_tools(self):
         import shutil
@@ -297,7 +361,9 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(len(entry["sample_tools"]) == 5 for entry in catalog["categories"]))
 
         result = await self.call("mcp_search_tools", {"query": "client RFI", "limit": 1}, headers)
-        matches = json.loads(result["content"][0]["text"])
+        search = json.loads(result["content"][0]["text"])
+        self.assertEqual((search["total"], search["offset"], search["next_offset"]), (1, 0, None))
+        matches = search["matches"]
         self.assertEqual([match["name"] for match in matches], ["mail_search_rfi"])
         self.assertLessEqual(len(matches[0]["description"]), 240)
         self.assertNotIn("\n", matches[0]["description"])
@@ -398,6 +464,8 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
                    "get list read describe search fetch find query inspect".split()]
         allowed += [{**tool(n), "annotations": {"readOnlyHint": True}}
                     for n in ("preview", "export_snapshot")]
+        allowed += [tool(n) for n in ("gmail_list_messages", "drive_get_file", "slack_search_messages",
+                                      "jira_get_issue", "sheets_read_range", "calendarListEvents")]
         denied = [tool(n) for n in ("mark_as_read", "trash_file", "unknown_operation",
                                     "run_mutation", "execute_write", "issue_permit", "export_file")]
         denied += [{**tool(v + "_record"), "annotations": {"readOnlyHint": True}}
@@ -407,6 +475,13 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
         denied += [{**tool("read_secret"), "annotations": {"readOnlyHint": True, "destructiveHint": True}},
                    {**tool("get_next_ticket"), "annotations": {"readOnlyHint": False}},
                    {**tool("preview2"), "annotations": {"readOnlyHint": "true"}}]
+        for name in ("get_or_create", "get_or_upsert", "find_or_insert", "read_and_mark",
+                     "read_and_acknowledge", "get_and_increment", "toggle_read_status",
+                     "erase_read_history", "overwrite_read_status", "flip_read_status", "getThenDelete",
+                     "get_create", "list_delete", "gmail_send_message", "gmail_mark_as_read",
+                     "drive_trash_file", "drive_delete_file", "sheets_update_values", "get_or_issue"):
+            self.assertFalse(mcp_proxy._read_only(tool(name)), name)
+            denied.append({**tool(name), "annotations": {"readOnlyHint": True}})
         self.upstreams["http://task/small"].tools = allowed + denied
         for threshold in (0, 1000):
             fake_listener = SimpleNamespace(
@@ -448,7 +523,6 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
                                            "offset": page["next_offset"], "limit": 999_999})
 
         for name, args, expected in (
-            ("mcp_search_tools", {"query": "lookup", "limit": 50}, catalog.search("lookup", 50)),
             ("mcp_get_tool_schema", {"tool_names": ["get_issue"]}, catalog.schemas(["get_issue"])),
             ("mcp_list_categories", {}, catalog.categories()),
         ):
@@ -464,6 +538,62 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await recover(first), source)
         struct = await catalog.call("mcp_read_page", {"page_id": secondary})
         self.assertEqual(json.loads(await recover(struct)), {"note": source})
+
+    async def test_search_pages_are_bounded_and_exhaustive(self):
+        definitions = [tool(f"area_{i:03}", "lookup " + "界🧪" * 115) for i in range(117)]
+        catalog = mcp_proxy._Catalog(AsyncMock(), {t["name"]: t for t in reversed(definitions)})
+        names, offset = [], 0
+        while offset is not None:
+            result = await catalog.call("mcp_search_tools", {"query": "lookup", "limit": 80,
+                                                            "offset": offset})
+            self.assertLessEqual(len(json.dumps(result).encode()), 16_000)
+            page = json.loads(result["content"][0]["text"])
+            self.assertEqual(page["offset"], len(names))
+            self.assertEqual(page["total"], len(definitions))
+            self.assertTrue(0 < len(page["matches"]) <= 50)
+            names.extend(t["name"] for t in page["matches"])
+            offset = page["next_offset"]
+            if offset is not None:
+                self.assertEqual(offset, len(names))
+        self.assertEqual(names, [t["name"] for t in definitions])
+        for bad in ({"limit": 0}, {"limit": True}, {"offset": -1}, {"offset": 1.5}):
+            result = await catalog.call("mcp_search_tools", {"query": "lookup", **bad})
+            self.assertTrue(result["isError"])
+        result = await catalog.call("mcp_search_tools", {"query": "lookup", "offset": 117})
+        self.assertEqual(json.loads(result["content"][0]["text"]),
+                         {"total": 117, "matches": [], "offset": 117, "next_offset": None})
+
+    async def test_audit_cannot_read_or_evict_solver_pages(self):
+        solver, auditor = (self.proxy._catalogs[urlsplit(endpoints["large"]).path]
+                           for endpoints in (self.proxy.endpoints, self.proxy.endpoints_ro))
+        self.assertIsNot(solver.pages, auditor.pages)
+        key = solver.pages.put("private")
+        self.assertTrue((await auditor.call("mcp_read_page", {"page_id": key}))["isError"])
+        for _ in range(65):
+            auditor.pages.put("audit page")
+        result = await solver.call("mcp_read_page", {"page_id": key})
+        self.assertEqual(json.loads(result["content"][0]["text"])["text"], "private")
+
+    async def test_probe_retries_transient_failures_once_with_time_left(self):
+        for error in (ConnectionRefusedError(), TimeoutError(), taskbridge.TaskError("connection reset"),
+                      taskbridge.MCPError("initialize: HTTP 503")):
+            with (patch.object(taskbridge, "MCPClient") as client,
+                  patch.object(asyncio, "sleep", new_callable=AsyncMock) as sleep):
+                client.return_value.initialize = AsyncMock(side_effect=[error, None])
+                client.return_value.list_tools = AsyncMock(return_value=[tool("get_file")])
+                catalog = await self.proxy._probe("drive", "http://task/drive", 10)
+                self.assertIn("get_file", catalog.tools)
+                sleep.assert_awaited_once_with(1.5)
+                self.assertEqual(client.call_count, 2)
+        for error, left, attempts in ((TimeoutError(), 100, 2), (ConnectionError(), 1, 1),
+                                      (taskbridge.MCPError("initialize: HTTP 401"), 100, 1)):
+            with (patch.object(taskbridge, "MCPClient") as client,
+                  patch.object(self.session, "time_left", return_value=left),
+                  patch.object(asyncio, "sleep", new_callable=AsyncMock) as sleep):
+                client.return_value.initialize = AsyncMock(side_effect=error)
+                self.assertIsNone(await self.proxy._probe("drive", "http://task/drive", 10))
+                self.assertEqual(client.call_count, attempts)
+                self.assertEqual(sleep.await_count, attempts - 1)
 
     async def test_oversized_direct_schema_switches_to_paged_discovery(self):
         definition = tool("get_issue", schema={"description": "x" * 16_001})
@@ -679,6 +809,97 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.exec.await_args.kwargs["timeout_sec"], 20)
         session.log.assert_awaited_with("Audit 1: PASS")
 
+    async def test_phase_limits_and_failed_mcp_discovery(self):
+        cases = [
+            ({}, 4000, (900, 22), (900, 18)),
+            ({"AUDIT_MAX_SEC": "70", "AUDIT_MAX_CALLS": "3",
+              "FIX_MAX_SEC": "40", "FIX_MAX_CALLS": "2"}, 4000, (70, 3), (40, 2)),
+            ({key: "0" for key in ("AUDIT_MAX_SEC", "AUDIT_MAX_CALLS", "FIX_MAX_SEC",
+                                   "FIX_MAX_CALLS")}, 4000, (3730, 0), (2910, 0)),
+            ({}, None, (900, 22), (900, 18)),
+            ({}, 600, (330, 22), (360, 18)),
+        ]
+        for env, left, audit, fix in cases:
+            with self.subTest(env=env, left=left):
+                session = self.make_session(5000 if left is not None else None)
+                session.mcp_servers = [{"name": "down", "url": "http://task/down"}]
+                after = None if left is None else left * 0.75
+                _, calls = await self.run_flow(session, [
+                    ("original", left), ("1. Load missing units.\nVERDICT: FAIL", after),
+                    ("complete answer", 0),
+                ], env)
+                self.assertNotIn("via MCP", calls[0][0]["system_prompt"])
+                self.assertNotIn("For app updates", calls[2][0]["system_prompt"])
+                self.assertNotIn("max_calls", calls[0][0])
+                for (options, _, _), expected in zip(calls[1:], (audit, fix)):
+                    self.assertEqual((options["phase_budget_sec"], options["max_calls"]), expected)
+                    self.assertEqual("model turns" in options["system_prompt"], bool(expected[1]))
+                    if expected[1]:
+                        self.assertIn(f"{expected[1]} model turns", options["system_prompt"])
+
+    async def test_http_codes_ignore_quantities_and_clean_stop_recovers(self):
+        for message, tag in (
+            ("HTTP 429: retry after 400 seconds", "429"),
+            ("HTTP/1.1 503: 401 tokens, 402 ms", "503"),
+            ("400 tokens\n401 ms\n402 seconds\nretry after 403", "unknown"),
+            ("response status code: 403", "403"), ('{"code":400}', "400"),
+            ("provider error 401", "401"), ("model failed\n  402 Payment Required", "402"),
+        ):
+            self.assertEqual(harness._safe_error_tag(message), tag, message)
+        self.assertTrue(harness._is_retryable_error(harness._safe_error_tag(
+            "HTTP 429: retry after 400 seconds")))
+        run = harness.Run(self.make_session(1800), "model", True)
+        for reason, fatal in (("error", "400"), ("stop", None)):
+            await run.on_event({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": reason, "errorMessage": "HTTP 400",
+            }})
+            self.assertEqual(run.fatal_error_tag, fatal)
+
+    async def test_live_phase_interrupts_sleeping_process_and_keeps_clean_last_turn(self):
+        # Use the real bridge. It suppresses ordinary callback exceptions and waits
+        # on the process independently of its stdout reader.
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(harness, "SOLVER_TMP", pathlib.Path(tmp)),
+              patch.object(harness, "AUDIT_TMP", pathlib.Path(tmp)),
+              patch.object(harness, "configure", return_value=("google", "model")),
+              patch.object(harness, "PI", str(pathlib.Path(tmp) / "pi"))):
+            for reasons, limit, audit, fatal in (
+                (["toolUse", "toolUse"], 2, True, False),
+                (["toolUse"], 1, False, False),
+                (["error"], 0, False, True),
+                (["toolUse", "stop"], 2, False, False),
+                (["toolUse", "stop"], 0, True, False),
+            ):
+                with self.subTest(reasons=reasons, limit=limit, audit=audit):
+                    session = self.make_session(900)
+                    session.final_message = "saved"
+                    meta = {}
+                    script = pathlib.Path(harness.PI)
+                    events = [json.dumps({"type": "message_end", "message": {
+                        "role": "assistant", "stopReason": reason, "errorMessage": "HTTP 402 PRIVATE",
+                        "content": [{"type": "text", "text": "answer"}], "usage": {"input": 3},
+                    }}) for reason in reasons]
+                    clean = reasons[-1] == "stop"
+                    script.write_text("#!/bin/sh\n" + "".join(f"echo '{event}'\n" for event in events)
+                                      + ("exit 0\n" if clean else "exec /bin/sleep 30\n"))
+                    script.chmod(0o700)
+                    async with asyncio.timeout(4):
+                        answer = await harness.run_pi_phase(
+                            session, Mock(env=dict), SimpleNamespace(endpoints={}, endpoints_ro={}),
+                            system_prompt="system", prompt_text="input", phase_meta=meta,
+                            max_calls=limit, read_only=audit, update_final=not audit,
+                        )
+                    self.assertEqual(answer, "answer" if clean else "")
+                    self.assertEqual(session.final_message, "answer" if clean and not audit else "saved")
+                    self.assertEqual(meta["calls"], len(reasons))
+                    self.assertEqual(meta["input_tokens"], 3 * len(reasons))
+                    self.assertEqual(meta["fatal_error_tag"], "402" if fatal else None)
+                    logs = str(session.log.await_args_list)
+                    self.assertNotIn("PRIVATE", logs)
+                    self.assertEqual("hit call cap" in logs, not clean and not fatal)
+                    if not clean and not fatal:
+                        session.log.assert_any_await(f"pi phase hit call cap (max_calls={limit})")
+
     async def test_fail_fix_stops_without_reaudit(self):
         session = self.make_session(1800)
         defect = "VERDICT: FAIL\n1. a.pdf: expected 12 mm, found 8 mm. Update section A."
@@ -874,7 +1095,7 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
         scripted = iter([
             ("", 1200, {"stop_reason": "error", "input_tokens": 5000}),
             ("Resumed PDF", 950, {"stop_reason": "stop", "input_tokens": 2000}),
-            ("", 900, {"stop_reason": "error", "input_tokens": 0}),
+            ("", 900, {"stop_reason": "error", "input_tokens": 0, "calls": 2}),
             ("VERDICT: PASS", 700, {"stop_reason": "stop", "input_tokens": 1000}),
         ])
 
@@ -903,10 +1124,15 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Resume attempt 1", calls[1]["prompt_text"])
         self.assertTrue(calls[2]["read_only"])
         self.assertTrue(calls[3]["read_only"])
+        self.assertEqual(calls[2]["max_calls"], 22)
+        self.assertEqual(calls[3]["max_calls"], 20)
         self.assertEqual(harness._safe_error_tag("HTTP 429 RESOURCE_EXHAUSTED SECRET_PROMPT"), "429,RESOURCE_EXHAUSTED")
         self.assertEqual(harness._safe_error_tag("HTTP 402 Payment Required depleted SECRET"), "402,DEPLETED")
         self.assertEqual(harness._safe_error_tag("completely unknown SECRET"), "unknown")
         self.assertTrue(harness._is_retryable_error("429,RESOURCE_EXHAUSTED"))
+        self.assertTrue(harness._is_retryable_error(
+            harness._safe_error_tag("HTTP 429 Too Many Requests: check billing details for higher quota")
+        ))
         self.assertFalse(harness._is_retryable_error("402,RESOURCE_EXHAUSTED"))
         self.assertFalse(harness._is_retryable_error("400,INVALID_ARGUMENT"))
 
@@ -941,7 +1167,7 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
                     return ""
 
                 manager = AsyncMock()
-                manager.__aenter__.return_value = SimpleNamespace(meta_servers=[])
+                manager.__aenter__.return_value = SimpleNamespace(meta_servers=[], endpoints={})
                 with (
                     patch.dict(os.environ, {"ERROR_BACKOFF_SEC": "0"}, clear=True),
                     patch.object(taskbridge, "Relay", return_value=AsyncMock()),
@@ -958,6 +1184,35 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
                     if stages == ["fatal"]:
                         session.exec.assert_not_awaited()
 
+    async def test_audit_retry_shares_wall_clock_and_call_limits(self):
+        for used_calls, elapsed, retry in ((2, 1, False), (1, 60, False), (1, 13, True)):
+            with self.subTest(used_calls=used_calls, elapsed=elapsed):
+                session = self.make_session(1800)
+                manager = AsyncMock()
+                manager.__aenter__.return_value = SimpleNamespace(meta_servers=[], endpoints={})
+                clock = Mock()
+                clock.monotonic.return_value = 100
+                audits = []
+
+                async def phase(active, relay, manager, **options):
+                    if options.get("read_only"):
+                        audits.append((options["phase_budget_sec"], options["max_calls"]))
+                        options["phase_meta"].update(stop_reason="error", input_tokens=0,
+                                                     error_tag="429", calls=used_calls)
+                        clock.monotonic.return_value = 100 + elapsed
+                        return ""
+                    active.final_message = "Delivered"
+                    return active.final_message
+
+                env = {"AUDIT_MAX_CALLS": "2", "AUDIT_MAX_SEC": "60", "ERROR_BACKOFF_SEC": "0"}
+                with (patch.dict(os.environ, env, clear=True),
+                      patch.object(harness, "time", clock),
+                      patch.object(taskbridge, "Relay", return_value=AsyncMock()),
+                      patch.object(harness, "MCPProxyManager", return_value=manager),
+                      patch.object(harness, "run_pi_phase", side_effect=phase)):
+                    self.assertEqual(await harness.solve(session), "Delivered")
+                self.assertEqual(audits, [(60, 2), (47, 1)] if retry else [(60, 2)])
+
     async def test_tight_budget_survives_full_phase_consumption(self):
         session = self.make_session(900)
         calls = []
@@ -971,7 +1226,7 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
             return active.final_message
 
         manager = AsyncMock()
-        manager.__aenter__.return_value = SimpleNamespace(meta_servers=[])
+        manager.__aenter__.return_value = SimpleNamespace(meta_servers=[], endpoints={})
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(taskbridge, "Relay", return_value=AsyncMock()),
@@ -1022,6 +1277,65 @@ class PhaseTests(unittest.IsolatedAsyncioTestCase):
                     session, relay, manager, require_reply=False, **kwargs
                 )
                 self.assertEqual(fallback, "")
+
+    async def test_capped_fix_preserves_prior_fallback(self):
+        session = self.make_session(900)
+        relay = Mock(env=dict)
+        manager = SimpleNamespace(endpoints={})
+        fallback = ["Saved solver fallback summary"]
+
+        async def capped_tool_turn(*args, on_line, **kwargs):
+            await on_line(json.dumps({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [{"type": "text", "text": "Interim repair narration"}],
+                },
+            }))
+            await asyncio.sleep(5)
+            return taskbridge.Finished(0, "")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(harness, "SOLVER_TMP", pathlib.Path(tmp)),
+            patch.object(harness, "configure", new_callable=AsyncMock,
+                         return_value=("google", "gemini-4-neon")),
+            patch.object(taskbridge, "run_process", side_effect=capped_tool_turn),
+        ):
+            out = await harness.run_pi_phase(
+                session, relay, manager, system_prompt="fix", prompt_text="repair",
+                phase_budget_sec=30, max_calls=1, update_final=True, fallback=fallback,
+            )
+        self.assertEqual(out, "")
+        self.assertEqual(fallback, ["Saved solver fallback summary"])
+
+        # Empty final stop after interim narration must also preserve prior fallback.
+        async def empty_stop_after_narration(*args, on_line, **kwargs):
+            await on_line(json.dumps({
+                "type": "message_end",
+                "message": {"role": "assistant", "stopReason": "toolUse",
+                            "content": [{"type": "text", "text": "Interim narration"}]},
+            }))
+            await on_line(json.dumps({
+                "type": "message_end",
+                "message": {"role": "assistant", "stopReason": "stop", "content": []},
+            }))
+            return taskbridge.Finished(0, "")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(harness, "SOLVER_TMP", pathlib.Path(tmp)),
+            patch.object(harness, "configure", new_callable=AsyncMock,
+                         return_value=("google", "gemini-4-neon")),
+            patch.object(taskbridge, "run_process", side_effect=empty_stop_after_narration),
+        ):
+            out2 = await harness.run_pi_phase(
+                session, relay, manager, system_prompt="fix", prompt_text="repair",
+                phase_budget_sec=30, max_calls=5, update_final=True, fallback=fallback,
+            )
+        self.assertEqual(out2, "")
+        self.assertEqual(fallback, ["Saved solver fallback summary"])
 
 
 if __name__ == "__main__":
