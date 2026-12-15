@@ -86,6 +86,7 @@ activate deactivate block unblock hide unhide swap format rebuild
 """.split())
 _READ_VERBS = set("get list read describe search fetch find query inspect lookup".split())
 _READ_NOUN_MODIFIERS = {"status", "history", "state", "flag", "flags", "receipt", "receipts", "count", "marker", "only"}
+_NON_PREFIX_CONNECTORS = {"as", "for", "to", "un", "not", "non"}
 
 
 def _read_only(tool: dict[str, Any]) -> bool:
@@ -108,12 +109,17 @@ def _read_only(tool: dict[str, Any]) -> bool:
             continue
         if word in _MUTATIONS:
             return False
-    if words[0] in _READ_VERBS:
-        return True
-    if len(words) > 1 and words[1] in _READ_VERBS:
-        # Guard against "<unknown_verb>_read_status" where "read" is a noun modifier, not a verb.
-        if words[1] == "read" and len(words) > 2 and words[2] in _READ_NOUN_MODIFIERS:
+    # Allow single-word or multi-word/versioned service prefixes (e.g., calendar_v2_list_events,
+    # google_drive_get_file) while rejecting noun-modifier or trailing "read" even with readOnlyHint.
+    for i in range(min(len(words), 4)):
+        w = words[i]
+        if w not in _READ_VERBS:
+            continue
+        if i > 0 and words[i - 1] in _NON_PREFIX_CONNECTORS:
             return False
+        if i > 0 and w == "read":
+            if i + 1 >= len(words) or words[i + 1] in _READ_NOUN_MODIFIERS:
+                return False
         return True
     return hints.get("readOnlyHint") is True
 
@@ -210,10 +216,22 @@ class _Catalog:
         for name in sorted(self.tools):
             category = re.split(r"[_.-]", name, maxsplit=1)[0] or name
             groups.setdefault(category, []).append(name)
+
+        def _sample_rank(tool_name: str) -> tuple[int, str]:
+            if not _read_only(self.tools[tool_name]):
+                return (2, tool_name)
+            split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", tool_name).lower()
+            words = set(re.findall(r"[a-z0-9]+", split))
+            return (0 if words & {"list", "search", "find", "query"} else 1, tool_name)
+
         return {
             "total_tools": len(self.tools),
             "categories": [
-                {"category": category, "count": len(names), "sample_tools": names[:5]}
+                {
+                    "category": category,
+                    "count": len(names),
+                    "sample_tools": sorted(names, key=_sample_rank)[:5],
+                }
                 for category, names in groups.items()
             ],
         }

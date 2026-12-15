@@ -30,15 +30,26 @@ def _time_hint(minutes: int | None) -> str:
 
 
 def _turn_hint(max_calls: int) -> str:
-    return f"\nUse at most {max_calls} model turns including the final answer." if max_calls > 0 else ""
+    if max_calls <= 0:
+        return ""
+    reserve = max(1, max_calls - 2)
+    return (
+        f"\nUse at most {max_calls} model turns including the final answer; "
+        f"finish all tool calls by turn {reserve} so your final turn always outputs "
+        "the complete required final report before the turn limit."
+    )
 
 
 def solver_system_prompt(workdir: str, minutes: int | None, has_mcp: bool,
                          meta_mcp_servers: list[str], enable_eng_tools: bool = True) -> str:
     world = """
-For app work, read authoritative emails, tickets, attachments and latest revisions via MCP.
-Perform requested updates and read back object IDs, status and version. After a timeout,
-check the current state before retrying a write.""" if has_mcp else ""
+For app work, sweep ALL relevant connected MCP channels systematically before finalizing:
+start with broad, unfiltered list calls across emails/inbox, chat/messaging channels,
+cloud drive/documents, calendar events, issue/ticket trackers and business records rather
+than stopping after a single narrow keyword search returns empty (narrow queries miss
+abbreviations, alternate project names and attachments). Read authoritative correspondence,
+tickets, attachments and latest revisions via MCP. Perform requested updates and
+read back object IDs, status and version. After a timeout, check the current state before retrying a write.""" if has_mcp else ""
     return f"""Read the full instruction. The task runs in Linux with no internet.
 Confirm exact deliverable paths and formats in {workdir}. Publish an early valid deliverable
 to the exact final destination path as soon as the core design is ready; never leave all work
@@ -79,7 +90,14 @@ package and summarize the delivered version and locations.
 
 
 def auditor_system_prompt(workdir: str, minutes: int | None, enable_eng_tools: bool = True,
-                          max_calls: int = 0, meta_mcp_servers: list[str] | None = None) -> str:
+                          max_calls: int = 0, meta_mcp_servers: list[str] | None = None,
+                          has_mcp: bool = False) -> str:
+    mcp_audit = """
+Independently check connected read-only MCP channels using broad list calls (emails/inbox,
+chat/messaging channels, cloud drive/docs, calendar, tickets/records) for superseding
+directives, comments, revisions or unperformed app updates—do not audit only local disk files.""" if (
+        has_mcp or meta_mcp_servers
+    ) else ""
     return f"""Conduct an independent restricted-tool audit of {workdir}. Complete your audit within the allocated turns.
 Keep all deliverables and sources unmodified. The write and edit tools are disabled.
 MCP is restricted to read-only endpoints when available. Use bash for inspection and
@@ -100,7 +118,7 @@ Check spatial clearances, live formula propagation on a scratch copy, app readba
 quantitative objectives O'—whether any cheaper or better permitted compliant method/alternative
 was overlooked without breaking G=1 (mark FAIL if a missed hard clause, hard-gate violation,
 or clearly better G=1 compliant alternative exists). Cite measured values and units. Identify
-the specific item affected.
+the specific item affected.{mcp_audit}
 {_engineering(enable_eng_tools)}{mcp_discovery_prompt(meta_mcp_servers or [])}
 Output a Markdown evidence table:
 | Check | Source Citation | Deliverable Evidence | Status |

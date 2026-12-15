@@ -465,9 +465,15 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
         allowed += [{**tool(n), "annotations": {"readOnlyHint": True}}
                     for n in ("preview", "export_snapshot")]
         allowed += [tool(n) for n in ("gmail_list_messages", "drive_get_file", "slack_search_messages",
-                                      "jira_get_issue", "sheets_read_range", "calendarListEvents")]
+                                      "jira_get_issue", "sheets_read_range", "calendarListEvents",
+                                      "calendar_v2_list_events", "google_drive_get_file",
+                                      "google_sheets_read_range", "jira_v2_get_issue",
+                                      "google_cloud_storage_list_buckets")]
         denied = [tool(n) for n in ("mark_as_read", "trash_file", "unknown_operation",
-                                    "run_mutation", "execute_write", "issue_permit", "export_file")]
+                                    "run_mutation", "execute_write", "issue_permit", "export_file",
+                                    "frob_as_read", "foo_bar_read", "foo_bar_read_status",
+                                    "prep_for_search", "jira_v2_issue_permit",
+                                    "calendar_v2_create_event", "calendar_v2_get_or_create")]
         denied += [{**tool(v + "_record"), "annotations": {"readOnlyHint": True}}
                    for v in ("archive delete remove create update edit write send post put patch set "
                              "add insert modify rename move copy approve reject submit close reopen "
@@ -501,6 +507,29 @@ class MCPProxyTests(unittest.IsolatedAsyncioTestCase):
                         result = (await catalog.call("mcp_call_tool", {"tool_name": name, "arguments": args})
                                   if catalog.meta else await catalog.call(name, args))
                         self.assertEqual(result["isError"], definition in denied, name)
+
+    def test_categories_prioritize_discovery_read_tools_and_prompts_cover_mcp_audit(self):
+        defs = [
+            tool("cal_add_attendee"),
+            tool("cal_cancel_event"),
+            tool("cal_create_event"),
+            tool("cal_delete_event"),
+            tool("cal_edit_event"),
+            tool("cal_v2_get_event"),
+            tool("cal_v2_list_events"),
+            tool("cal_v2_search_events"),
+        ]
+        catalog = mcp_proxy._Catalog(AsyncMock(), {t["name"]: t for t in defs})
+        cats = catalog.categories()["categories"]
+        self.assertEqual(len(cats), 1)
+        samples = cats[0]["sample_tools"]
+        self.assertEqual(len(samples), 5)
+        self.assertEqual(samples[:3], ["cal_v2_list_events", "cal_v2_search_events", "cal_v2_get_event"])
+        sp = prompts.solver_system_prompt("/filesystem", 60, True, ["apps"])
+        self.assertIn("unfiltered list", sp)
+        ap = prompts.auditor_system_prompt("/filesystem", 15, True, 22, ["apps"], has_mcp=True)
+        self.assertIn("broad list calls", ap)
+        self.assertIn("by turn 20", ap)
 
     async def test_model_facing_pages_round_trip(self):
         source = '雪🧪"\\\n' * 6000

@@ -122,12 +122,14 @@ def sheet_paths(z):
 
 
 def inventory(args, scratch, workdir):
+    explicit_roots = bool(args.get("roots"))
     roots = args.get("roots")
     if not roots:
         roots = (["/app", "/filesystem", "/workspace", "/data"] if Path(workdir).resolve() == Path("/")
                  else [workdir, "/app/files", "/filesystem"])
     seen = set()
     visited = set()
+    warnings = []
 
     def skip_dir(path):
         return path == scratch or any(
@@ -135,12 +137,17 @@ def inventory(args, scratch, workdir):
             for parent in (path, *path.parents)
         )
 
-    for root in roots:
-        root = Path(root).resolve()
-        if not root.exists() or skip_dir(root):
-            continue
-        if root.is_file():
-            seen.add(str(root))
+    for raw_root in roots:
+        try:
+            root = Path(raw_root).resolve()
+            if not root.exists() or skip_dir(root):
+                continue
+            if root.is_file():
+                seen.add(str(root))
+                continue
+        except OSError as exc:
+            if explicit_roots:
+                warnings.append(f"Skipped unreadable root {raw_root}: {exc}")
             continue
         for parent, dirs, files in os.walk(root):
             if parent in visited:
@@ -150,8 +157,11 @@ def inventory(args, scratch, workdir):
             dirs[:] = [d for d in dirs if not d.startswith(".") and not skip_dir(Path(parent, d))]
             for name in files:
                 path = Path(parent, name)
-                if not name.startswith(".") and not path.is_symlink() and path.is_file():
-                    seen.add(str(path))
+                try:
+                    if not name.startswith(".") and not path.is_symlink() and path.is_file():
+                        seen.add(str(path))
+                except OSError:
+                    continue
     lookup = index(scratch)
     handles = {v: k for k, v in lookup.items()}
     files = sorted(seen)
@@ -200,7 +210,10 @@ def inventory(args, scratch, workdir):
                 except zipfile.BadZipFile:
                     yield dict(ref=ref, warning="invalid archive")
 
-    return {**page(records(), args, "files"), "capabilities": capabilities()}
+    result = {**page(records(), args, "files"), "capabilities": capabilities()}
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def coord(cell):

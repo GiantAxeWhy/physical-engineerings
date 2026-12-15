@@ -125,6 +125,24 @@ class Tools(unittest.TestCase):
         self.assertEqual(detail["cells"][0]["formula"], "=B1*2")
         self.assertEqual(detail["cells"][0]["cached_value"], 8)
 
+    def test_inventory_skips_unreadable_roots(self):
+        orig_exists = pathlib.Path.exists
+
+        def guarded_exists(p):
+            if str(p) == "/app/files":
+                raise PermissionError(13, "Permission denied", str(p))
+            return orig_exists(p)
+
+        with unittest.mock.patch.object(pathlib.Path, "exists", autospec=True, side_effect=guarded_exists):
+            result = self.call("inventory")
+        self.assertGreaterEqual(result["total"], 1)
+        self.assertTrue(any(row["path"].endswith("calc.xlsx") for row in result["files"]))
+        self.assertNotIn("warnings", result)
+        with unittest.mock.patch.object(pathlib.Path, "exists", autospec=True, side_effect=guarded_exists):
+            explicit = self.call("inventory", roots=["/app/files", str(self.root)])
+        self.assertIn("warnings", explicit)
+        self.assertTrue(any("Permission denied" in w for w in explicit["warnings"]))
+
     def test_find_office_tables_footnotes_and_pagination(self):
         doc = self.root / "guide.docx"
 

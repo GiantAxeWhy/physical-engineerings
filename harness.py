@@ -558,7 +558,9 @@ async def _solve(session: taskbridge.Session, fallback: list[str]) -> str:
                         report = await _checked_phase(
                             session, relay, mcp, read_only=True, update_final=False,
                             system_prompt=auditor_system_prompt(
-                                session.workdir, _minutes(budget), eng, calls, mcp.meta_servers,
+                                session.workdir, _minutes(budget), eng, calls,
+                                mcp.meta_servers,
+                                has_mcp=bool(getattr(mcp, "endpoints_ro", None)),
                             ),
                             prompt_text=auditor_user_prompt(session.instruction, snapshot, submitted),
                             phase_budget_sec=budget, max_calls=calls,
